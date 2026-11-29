@@ -40,6 +40,8 @@ import { RegistrationHelperComponent } from '../registration-helper/registration
 import { MatDialogModule } from '@angular/material/dialog';
 import { MatIconModule } from '@angular/material/icon';
 import { provideHttpClient, withInterceptorsFromDi, withXhr } from '@angular/common/http';
+import { of } from 'rxjs';
+import { RestService } from '../../services/rest.service';
 import { StateService } from '../../services/state.service';
 import { CurrentContextModel } from '../../models/current-context.model';
 
@@ -345,6 +347,47 @@ describe('DbContentComponent', () => {
         db: 'pdb21'
       }
     });
+  });
+
+  it('should refresh database metadata and active object while preserving AI chat history and session', () => {
+    const stateService = TestBed.inject(StateService);
+    const restService = TestBed.inject(RestService);
+
+    // Seed active AI context that must survive refresh
+    stateService.clearChatHistory();
+    const initialSession = stateService.getSessionId();
+    stateService.addMessage({ user: 'You', text: 'Analyze table EMPLOYEES' });
+    stateService.addMessage({ user: 'Visulate', text: 'EMPLOYEES stores staff records.' });
+
+    const ctx = new CurrentContextModel('pdb21', 'HR', 'TABLE', 'EMPLOYEES', '', false, ['EMPLOYEES']);
+    component.currentContext = ctx;
+
+    const clearCacheSpy = spyOn(restService, 'clearDatabaseCache').and.callThrough();
+    const endpointsSpy = spyOn(restService, 'getEndpoints$').and.returnValue(of({
+      databases: [{ endpoint: 'pdb21', dbType: 'oracle', schemas: [] }],
+      setErrorMessage: () => {}
+    } as any));
+    const listSpy = spyOn(restService, 'getObjectList$').and.returnValue(of(['EMPLOYEES', 'NEW_TABLE_FROM_SQLPLUS']));
+    const detailsSpy = spyOn(restService, 'getObjectDetails$').and.returnValue(of({
+      objectProperties: [
+        { title: 'Columns', description: '', display: ['name'], link: '', rows: [{ name: 'NEW_COL' }] }
+      ]
+    } as any));
+    spyOn(component, 'loadRelatedCodeFiles');
+
+    stateService.triggerDatabaseRefresh();
+
+    expect(clearCacheSpy).toHaveBeenCalled();
+    expect(endpointsSpy).toHaveBeenCalledWith('*', true);
+    expect(listSpy).toHaveBeenCalledWith('pdb21', 'HR', 'TABLE', '*', '*', true);
+    expect(detailsSpy).toHaveBeenCalledWith('pdb21', 'HR', 'TABLE', 'EMPLOYEES', true);
+    expect(component.objectDetails.objectProperties[0].rows[0]['name']).toBe('NEW_COL');
+    expect(ctx.objectList).toContain('NEW_TABLE_FROM_SQLPLUS');
+
+    // AI context must remain intact
+    expect(stateService.getSessionId()).toBe(initialSession);
+    expect(stateService.getChatHistory().length).toBe(2);
+    expect(stateService.getChatHistory()[0].text).toBe('Analyze table EMPLOYEES');
   });
 });
 

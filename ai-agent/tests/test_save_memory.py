@@ -288,6 +288,7 @@ def test_specialists_equipped_with_save_memory_and_readme_reads_central_code_map
     from schema_comparison_agent.agent import create_schema_comparison_agent
     from invalid_objects.agent import create_invalid_objects_agent
     from app_developer.agent import create_app_developer_agent
+    from migration_agent.agent import create_migration_agent
     from readme_generator.generator import load_indexed_dependencies
     import json
 
@@ -296,15 +297,21 @@ def test_specialists_equipped_with_save_memory_and_readme_reads_central_code_map
     with patch("common.tools.get_mcp_toolsets", return_value=(MagicMock(), MagicMock())), \
          patch("schema_comparison_agent.agent.get_mcp_toolsets", return_value=(MagicMock(), MagicMock())), \
          patch("invalid_objects.agent.get_mcp_toolsets", return_value=(MagicMock(), MagicMock())), \
-         patch("app_developer.agent.get_mcp_toolsets", return_value=(MagicMock(), MagicMock())):
+         patch("app_developer.agent.get_mcp_toolsets", return_value=(MagicMock(), MagicMock())), \
+         patch("migration_agent.agent.get_mcp_toolsets", return_value=(MagicMock(), MagicMock())):
         comp_agent = create_schema_comparison_agent()
         inv_agent = create_invalid_objects_agent()
         dev_agent = create_app_developer_agent()
+        mig_agent = create_migration_agent()
 
         assert "save_memory_record" in [getattr(t, "name", "") for t in comp_agent.tools]
         assert "save_memory_record" in [getattr(t, "name", "") for t in inv_agent.tools]
         assert "save_memory_record" in [getattr(t, "name", "") for t in dev_agent.tools]
+        assert "save_memory_record" in [getattr(t, "name", "") for t in mig_agent.tools]
+        assert "load_migration_project" in [getattr(t, "name", "") for t in mig_agent.tools]
         assert "NEVER write `visulate/` memory files" in dev_agent.instruction
+        assert "docs/projects/" in dev_agent.instruction
+        assert "cross-engine" in comp_agent.instruction
 
     # Verify readme_generator loads code maps from central visulate-memory/<db>/code-maps/<repo>/
     mem_code_map_dir = os.path.join(base_dir, "visulate-memory", "pdb21", "code-maps", project_id)

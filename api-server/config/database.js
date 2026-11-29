@@ -75,15 +75,27 @@ const endpoints = [
             connectString: 'localhost:5432/cmbs'
         }
     },
-   {
+    {
         namespace: 'odoo',
         description: 'odoo Database',
-        connect: { poolAlias: 'odoo',
-                    dbType: 'postgres',
-                    user: 'visulate',
-                    password: 'visLand32754',
-                    connectString: 'localhost:5432/odoo'
-                }
+        connect: {
+            poolAlias: 'odoo',
+            dbType: 'postgres',
+            user: 'visulate',
+            password: 'visLand32754',
+            connectString: 'localhost:5432/odoo'
         }
+    },
+    {
+        namespace: 'property_mgmt',
+        description: 'Property Management Database (Postgres)',
+        connect: {
+            poolAlias: 'property_mgmt',
+            dbType: 'postgres',
+            user: 'visulate',
+            password: 'visLand32754',
+            connectString: 'localhost:5432/property_mgmt'
+        }
+    }
 ];
 module.exports.endpoints = endpoints;

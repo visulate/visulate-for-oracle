@@ -43,6 +43,7 @@ export class MainNavComponent implements OnInit, OnDestroy {
   public enableGitIntegration = environment.enableGitIntegration;
   public workbenchToolbar$ = this.state.workbenchToolbar$;
   public workbenchSidenav$ = this.state.workbenchSidenav$;
+  public isRefreshingDatabase$ = this.state.isRefreshingDatabase$;
 
   constructor(
     media: MediaMatcher,
@@ -268,6 +269,10 @@ export class MainNavComponent implements OnInit, OnDestroy {
       }
     }
     return params;
+  }
+
+  refreshDatabase(): void {
+    this.state.triggerDatabaseRefresh();
   }
 
   expandAll() {

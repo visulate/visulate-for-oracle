@@ -226,13 +226,9 @@ def create_validate_directory_tool() -> FunctionTool:
             if os.path.exists(target_readme) and os.path.commonpath([repo_path, target_real]) != repo_path:
                 raise ValueError(f"Refusing to write to target outside repository: {target_readme}")
 
-            os.makedirs(os.path.dirname(target_readme), exist_ok=True)
-            with open(target_readme, "w", encoding="utf-8") as f:
-                f.write(content)
-                f.flush()
-                os.fsync(f.fileno())
-
             rel_readme = os.path.relpath(target_readme, repo_path).replace("\\", "/")
+            from common.file_changes import write_text_tracked
+            write_text_tracked(target_readme, content, repo=project_id, rel_path=rel_readme, fsync=True)
             action = "Updated" if target_info['has_existing_readme'] else "Created"
 
             return f"### {action} README.md\n- Path: [`{rel_readme}`](/workbench?file={rel_readme})\n- Summary: {summary}"

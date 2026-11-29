@@ -11,7 +11,7 @@ from google.adk.agents.run_config import StreamingMode
 from google.genai import types
 from common.context import progress_callback_var, stream_callback_var, session_id_var, browser_session_id_var, auth_token_var, cancelled_var, cancelled_sessions, ui_context_var, db_credentials_var, timeout_signal_var
 from common.utils import format_tool_name
-from common.config import get_ai_timeout, get_max_attachments
+from common.config import get_ai_timeout, get_ai_background_timeout, get_max_attachments
 import time
 
 from google.adk.flows.llm_flows.auto_flow import AutoFlow
@@ -253,7 +253,11 @@ def create_agent_app(agent_factory: Callable[[], LlmAgent], agent_name: str) -> 
 
             def progress_callback(msg):
                 try:
-                    clean_msg = str(msg).replace("▌STATUS: ", "").replace("▌STATUS:", "").strip()
+                    raw = str(msg)
+                    if raw.startswith("▌FILE_CHANGE:"):
+                        loop.call_soon_threadsafe(queue.put_nowait, f"{raw.rstrip()}\n")
+                        return
+                    clean_msg = raw.replace("▌STATUS: ", "").replace("▌STATUS:", "").strip()
                     loop.call_soon_threadsafe(queue.put_nowait, f"▌STATUS: {clean_msg}\n")
                 except Exception as e:
                     logger.error(f"Error in progress callback: {e}")
@@ -313,6 +317,15 @@ def create_agent_app(agent_factory: Callable[[], LlmAgent], agent_name: str) -> 
                         project_id = context_data.get("projectId")
                         endpoint = context_data.get("endpoint")
                         user_tenant = context_data.get("username")
+                        if project_id:
+                            preamble += f"- Selected Repository: {project_id}\n"
+                            try:
+                                from common.repo_tools import format_repo_context_preamble
+                                repo_ctx = format_repo_context_preamble(project_id, username=user_tenant)
+                                if repo_ctx:
+                                    preamble += f"\n{repo_ctx}\n"
+                            except Exception as repo_ctx_err:
+                                logger.debug(f"Could not attach repo context: {repo_ctx_err}")
                         okf_context = get_okf_context(
                             project_id,
                             endpoint,
@@ -331,6 +344,7 @@ def create_agent_app(agent_factory: Callable[[], LlmAgent], agent_name: str) -> 
 
                     agent_message = types.Content(role="user", parts=[types.Part(text=full_message)])
                     run_config = RunConfig(streaming_mode=StreamingMode.SSE)
+                    streamed_partial_this_turn = False
 
                     async for event in runner.run_async(
                         user_id="visulate_user",
@@ -340,8 +354,9 @@ def create_agent_app(agent_factory: Callable[[], LlmAgent], agent_name: str) -> 
                     ):
                          if event.get_function_calls() or event.get_function_responses():
                              has_tool_call = True
+                         is_partial = bool(getattr(event, "partial", False))
                          
-                         logger.info(f"Sub-agent Event: {type(event)}")
+                         logger.info(f"Sub-agent Event: {type(event)} (partial={is_partial})")
                          if event.finish_reason:
                               logger.info(f"Sub-agent Finish Reason: {event.finish_reason}")
 
@@ -349,11 +364,21 @@ def create_agent_app(agent_factory: Callable[[], LlmAgent], agent_name: str) -> 
                              for part in event.content.parts:
                                  if part.text is not None:
                                      if part.text:
-                                         logger.info(f"Sub-agent Part Text: {len(part.text)} chars")
-                                         await queue.put(part.text)
+                                         if is_partial:
+                                             streamed_partial_this_turn = True
+                                             logger.info(f"Sub-agent Part Text (partial): {len(part.text)} chars")
+                                             await queue.put(part.text)
+                                         elif streamed_partial_this_turn:
+                                             # ADK emits a final aggregated non-partial event after SSE partial chunks;
+                                             # skip re-emitting it to prevent word-for-word duplicate output.
+                                             logger.info(f"Sub-agent Final Aggregated Text skipped (already streamed {len(part.text)} chars)")
+                                         else:
+                                             logger.info(f"Sub-agent Part Text (final): {len(part.text)} chars")
+                                             await queue.put(part.text)
                                      else:
                                           logger.info("Sub-agent Part Text: Empty string")
                                  elif part.function_call:
+                                     streamed_partial_this_turn = False
                                      logger.info(f"Sub-agent Part Function Call: {part.function_call.name}")
                                      if part.function_call.name == "report_progress":
                                          msg = part.function_call.args.get("message", "")
@@ -365,11 +390,14 @@ def create_agent_app(agent_factory: Callable[[], LlmAgent], agent_name: str) -> 
                                          readable_name = format_tool_name(part.function_call.name)
                                          await queue.put(f"▌STATUS: Executing {readable_name}...\n")
                                  elif part.function_response:
+                                     streamed_partial_this_turn = False
                                      logger.info(f"Sub-agent Part Function Response: {part.function_response.name}")
                                      readable_name = format_tool_name(part.function_response.name)
                                      await queue.put(f"▌STATUS: {readable_name} completed, generating response...\n")
                                  else:
                                      logger.info(f"Sub-agent Part Other: {part}")
+                             if not is_partial:
+                                 streamed_partial_this_turn = False
                          else:
                              # Log more detail for empty content events
                              logger.info(f"Sub-agent Event (Empty Content): finish_reason={event.finish_reason}, error_code={getattr(event, 'error_code', 'N/A')}")
@@ -385,7 +413,11 @@ def create_agent_app(agent_factory: Callable[[], LlmAgent], agent_name: str) -> 
             agent_task = asyncio.create_task(run_agent())
 
             start_time = time.time()
-            timeout_limit = get_ai_timeout()
+            requested_timeout = data.get("timeout_seconds")
+            if isinstance(requested_timeout, (int, float)) and requested_timeout > 0:
+                timeout_limit = min(int(requested_timeout), get_ai_background_timeout())
+            else:
+                timeout_limit = get_ai_timeout()
             is_timeout = False
 
             try:

@@ -17,7 +17,7 @@
 import { AfterViewInit, ChangeDetectorRef, Component, ElementRef, HostListener, Input, OnDestroy, OnInit, TemplateRef, ViewChild } from '@angular/core';
 import { ActivatedRoute, Router } from '@angular/router';
 import { RestService } from '../../services/rest.service';
-import { StateService } from '../../services/state.service';
+import { StateService, AiFileChange } from '../../services/state.service';
 import { MatDialog } from '@angular/material/dialog';
 import { MatSnackBar } from '@angular/material/snack-bar';
 import { MatMenuTrigger } from '@angular/material/menu';
@@ -42,6 +42,20 @@ export interface FileTreeNode {
   dbBadges?: string[];
   extraBadgeCount?: number;
   gitStatus?: string;
+}
+
+export interface OpenEditorTab {
+  key: string;
+  repo: string;
+  path: string;
+  name: string;
+  content: string;
+  savedContent: string;
+  isDirty: boolean;
+  isMarkdown: boolean;
+  mdViewMode: 'edit' | 'split' | 'preview';
+  loaded: boolean;
+  aiDiff?: AiFileChange | null;
 }
 
 export interface WorkspaceState {
@@ -97,6 +111,434 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
   public workspaceMap: Record<string, WorkspaceState> = {};
   public compareSource: { repo: string; path: string } | null = null;
   public activeCompare: { leftRepo: string; leftPath: string; rightRepo: string; rightPath: string } | null = null;
+  public activeAiDiff: AiFileChange | null = null;
+  public openTabs: OpenEditorTab[] = [];
+  public activeTabKey: string = '';
+  private isUpdatingModelProgrammatically: boolean = false;
+
+  public get activeTab(): OpenEditorTab | null {
+    if (!this.activeTabKey) return null;
+    return this.openTabs.find(t => t.key === this.activeTabKey) || null;
+  }
+
+  public makeTabKey(repo: string, filePath: string): string {
+    return `${repo || ''}::${filePath}`;
+  }
+
+  public trackByTabKey(_index: number, tab: OpenEditorTab): string {
+    return tab.key;
+  }
+
+  public getTabSublabel(tab: OpenEditorTab): string {
+    if (!tab) return '';
+    const duplicates = this.openTabs.filter(t => t.name === tab.name);
+    if (duplicates.length <= 1) return '';
+    const parts = tab.path.split('/');
+    if (parts.length > 1) {
+      return parts[parts.length - 2];
+    }
+    return tab.repo || '';
+  }
+
+  private snapshotActiveTabBuffer(): void {
+    const tab = this.activeTab;
+    if (!tab) return;
+    if (tab.isMarkdown) {
+      tab.mdViewMode = this.mdViewMode;
+    }
+    if (this.viewMode === 'editor' && this.monacoEditor && !this.isUpdatingModelProgrammatically) {
+      const currentVal = this.monacoEditor.getValue();
+      tab.content = currentVal;
+      if (tab.loaded) {
+        tab.isDirty = tab.content !== tab.savedContent;
+      }
+    }
+  }
+
+  private disposeTabMonacoModel(repo: string, filePath: string): void {
+    if (typeof monaco === 'undefined' || !monaco?.editor) return;
+    try {
+      const safeRepo = (repo || 'default').replace(/[^a-zA-Z0-9._-]/g, '_');
+      const safePath = (filePath || 'untitled').replace(/[^a-zA-Z0-9._-]/g, '_');
+      const uri = monaco.Uri.parse(`inmemory://workbench/${safeRepo}/${safePath}`);
+      const model = monaco.editor.getModel(uri);
+      if (model) {
+        model.dispose();
+      }
+    } catch (_) { }
+  }
+
+  private ensureTabEntry(
+    repo: string,
+    filePath: string,
+    mdModeOverride?: 'edit' | 'split' | 'preview'
+  ): OpenEditorTab {
+    const key = this.makeTabKey(repo, filePath);
+    let tab = this.openTabs.find(t => t.key === key);
+    const isMd = filePath.toLowerCase().endsWith('.md') || filePath.toLowerCase().endsWith('.markdown');
+    const latestAi = typeof this.state.getLatestAiFileChange === 'function'
+      ? this.state.getLatestAiFileChange(repo, filePath)
+      : null;
+
+    if (!tab) {
+      const parts = filePath.split('/');
+      const defaultMdMode: 'edit' | 'split' | 'preview' = mdModeOverride
+        || (isMd ? (this.mdViewMode || 'edit') : 'edit');
+      tab = {
+        key,
+        repo,
+        path: filePath,
+        name: parts[parts.length - 1] || filePath,
+        content: '',
+        savedContent: '',
+        isDirty: false,
+        isMarkdown: isMd,
+        mdViewMode: defaultMdMode,
+        loaded: false,
+        aiDiff: latestAi
+      };
+      this.openTabs = [...this.openTabs, tab];
+    } else {
+      if (mdModeOverride && isMd) {
+        tab.mdViewMode = mdModeOverride;
+      }
+      if (latestAi && (!tab.aiDiff || latestAi.timestamp >= tab.aiDiff.timestamp)) {
+        tab.aiDiff = latestAi;
+      }
+    }
+    return tab;
+  }
+
+  public activateTab(tab: OpenEditorTab): void {
+    if (!tab) return;
+    if (this.activeTabKey === tab.key && this.viewMode !== 'migration' && !this.activeCompare && !this.activeAiDiff) {
+      return;
+    }
+    this.snapshotActiveTabBuffer();
+    this.activeCompare = null;
+    this.activeAiDiff = null;
+    if (tab.repo && this.selectedRepoFolder !== tab.repo) {
+      this.activateWorkspace(tab.repo, false);
+    }
+    const modeChanged = this.viewMode !== 'editor';
+    if (modeChanged) {
+      this.viewMode = 'editor';
+    }
+    this.openFile(tab.path, { mdMode: tab.isMarkdown ? tab.mdViewMode : 'edit' });
+    if (modeChanged) {
+      this.cdRef.detectChanges();
+      this.layoutEditorsSoon();
+    }
+  }
+
+  public onTabAuxClick(event: MouseEvent, tab: OpenEditorTab): void {
+    if (event.button === 1) {
+      event.preventDefault();
+      event.stopPropagation();
+      this.closeTab(tab);
+    }
+  }
+
+  public closeTab(tab: OpenEditorTab, event?: Event): void {
+    if (event) {
+      event.stopPropagation();
+    }
+    if (!tab) return;
+    if (tab.key === this.activeTabKey) {
+      this.snapshotActiveTabBuffer();
+    }
+    if (tab.isDirty) {
+      if (!confirm(`Discard unsaved changes to '${tab.name}'?`)) {
+        return;
+      }
+    }
+    const idx = this.openTabs.findIndex(t => t.key === tab.key);
+    if (idx === -1) return;
+
+    this.disposeTabMonacoModel(tab.repo, tab.path);
+    const nextTabs = this.openTabs.filter(t => t.key !== tab.key);
+    this.openTabs = nextTabs;
+
+    if (this.activeAiDiff && this.activeAiDiff.repo === tab.repo && this.activeAiDiff.path === tab.path) {
+      this.activeAiDiff = null;
+    }
+
+    if (this.activeTabKey === tab.key) {
+      if (nextTabs.length > 0) {
+        const nextTab = nextTabs[Math.max(0, idx - 1)];
+        this.activeTabKey = '';
+        this.activateTab(nextTab);
+      } else {
+        this.clearOpenEditorState('Closed document');
+      }
+    } else {
+      this.cdRef.detectChanges();
+    }
+  }
+
+  public closeOtherTabs(keepTab?: OpenEditorTab): void {
+    const anchor = keepTab || this.activeTab;
+    if (!anchor) return;
+    this.snapshotActiveTabBuffer();
+    const others = this.openTabs.filter(t => t.key !== anchor.key);
+    const dirtyOthers = others.filter(t => t.isDirty);
+    if (dirtyOthers.length > 0) {
+      if (!confirm(`Discard unsaved changes in ${dirtyOthers.length} other tab(s)?`)) {
+        return;
+      }
+    }
+    for (const t of others) {
+      this.disposeTabMonacoModel(t.repo, t.path);
+    }
+    this.openTabs = [anchor];
+    if (this.activeTabKey !== anchor.key) {
+      this.activeTabKey = '';
+      this.activateTab(anchor);
+    } else {
+      this.cdRef.detectChanges();
+    }
+  }
+
+  public closeAllTabs(): void {
+    this.snapshotActiveTabBuffer();
+    const dirtyTabs = this.openTabs.filter(t => t.isDirty);
+    if (dirtyTabs.length > 0) {
+      if (!confirm(`Discard unsaved changes in ${dirtyTabs.length} open document(s)?`)) {
+        return;
+      }
+    }
+    for (const t of this.openTabs) {
+      this.disposeTabMonacoModel(t.repo, t.path);
+    }
+    this.openTabs = [];
+    this.clearOpenEditorState('Closed all documents');
+  }
+
+  private clearOpenEditorState(statusMessage?: string): void {
+    this.activeTabKey = '';
+    this.selectedFilePath = '';
+    this.activeFileContent = '';
+    this.originalContent = '';
+    this.modifiedContent = '';
+    this.markdownPreviewContent = '';
+    this.activeCompare = null;
+    this.activeAiDiff = null;
+    this.currentFileDbObjects = [];
+    if (this.viewMode === 'diff') {
+      this.viewMode = 'editor';
+    }
+    if (this.monacoEditor) {
+      this.isUpdatingModelProgrammatically = true;
+      try {
+        this.monacoEditor.setValue('');
+      } catch (_) { }
+      this.isUpdatingModelProgrammatically = false;
+    }
+    const url = this.router.url || '';
+    if (url.includes('/workbench') && this.route.snapshot.queryParams['file']) {
+      this.router.navigate([], {
+        relativeTo: this.route,
+        queryParams: { file: null },
+        queryParamsHandling: 'merge',
+        replaceUrl: true
+      });
+    }
+    if (statusMessage) {
+      this.setStatus(statusMessage, false);
+    }
+    this.cdRef.detectChanges();
+  }
+
+  public handleAiFileChanged(change: AiFileChange): void {
+    if (!change || !change.path) return;
+    const repo = change.repo || this.selectedRepoFolder || this.projectId || '';
+    const key = this.makeTabKey(repo, change.path);
+    const existingTab = this.openTabs.find(t => t.key === key);
+    if (existingTab) {
+      existingTab.aiDiff = change;
+      if (change.action === 'deleted') {
+        if (!existingTab.isDirty && this.activeAiDiff?.path !== change.path) {
+          this.closeTab(existingTab);
+        }
+      } else if (!existingTab.isDirty) {
+        existingTab.content = change.after || '';
+        existingTab.savedContent = change.after || '';
+        existingTab.loaded = true;
+        if (this.activeTabKey === key && this.viewMode === 'editor' && !this.activeCompare && !this.activeAiDiff) {
+          this.activeFileContent = existingTab.content;
+          this.setMarkdownPreview(existingTab.content);
+          try {
+            this.updateSingleEditorModel();
+          } catch (_) { }
+        }
+      }
+    }
+    if (repo && this.workspaceMap[repo]) {
+      this.loadWorkspaceFiles(repo, repo === this.selectedRepoFolder);
+      this.loadGitStatusForWorkspace(repo);
+    }
+    if (repo === this.selectedRepoFolder) {
+      this.loadGitStatus();
+    }
+    const actionLabel = change.action === 'created'
+      ? 'created'
+      : (change.action === 'deleted' ? 'deleted' : 'updated');
+    this.setStatus(
+      `AI ${actionLabel} ${change.path} (+${change.addedLines}/-${change.removedLines})`,
+      false
+    );
+    this.cdRef.detectChanges();
+  }
+
+  public openAiFileDiff(change: AiFileChange | null | undefined): void {
+    if (!change || !change.path) return;
+    this.snapshotActiveTabBuffer();
+    const repo = change.repo || this.selectedRepoFolder || this.projectId || '';
+    if (repo && this.selectedRepoFolder !== repo && this.workspaceMap[repo]) {
+      this.activateWorkspace(repo, false);
+    }
+    const tab = this.ensureTabEntry(repo, change.path);
+    tab.aiDiff = change;
+    tab.content = change.after || '';
+    tab.savedContent = change.after || '';
+    tab.isDirty = false;
+    tab.loaded = true;
+
+    this.activeTabKey = tab.key;
+    this.activeCompare = null;
+    this.activeAiDiff = change;
+    this.selectedFilePath = change.path;
+    this.activeFileContent = change.after || '';
+    this.originalContent = change.before || '';
+    this.modifiedContent = change.after || '';
+    this.viewMode = 'diff';
+    this.updateCurrentFileDbObjects();
+
+    const url = this.router.url || '';
+    if (url.includes('/workbench') && this.route.snapshot.queryParams['mode'] === 'migration') {
+      this.router.navigate([], {
+        relativeTo: this.route,
+        queryParams: { mode: null, file: change.path, projectId: repo || undefined },
+        queryParamsHandling: 'merge',
+        replaceUrl: true
+      });
+    }
+
+    this.cdRef.detectChanges();
+    setTimeout(() => {
+      if (this.isDestroyed) return;
+      this.initMonaco();
+      try {
+        this.updateDiffEditorModels();
+      } catch (e) {
+        console.error('Error setting AI diff models:', e);
+      }
+      if (this.diffEditor) {
+        this.diffEditor.layout();
+      }
+      this.setStatus(
+        `Viewing AI Diff for ${change.path} (+${change.addedLines}/-${change.removedLines})`,
+        false
+      );
+      this.cdRef.detectChanges();
+    }, 0);
+  }
+
+  public exitAiDiff(): void {
+    this.activeAiDiff = null;
+    this.viewMode = 'editor';
+    this.cdRef.detectChanges();
+    setTimeout(() => {
+      if (this.isDestroyed) return;
+      this.initMonaco();
+      if (this.activeTab) {
+        this.activeFileContent = this.activeTab.content;
+        this.setMarkdownPreview(this.activeFileContent);
+        this.updateSingleEditorModel();
+      } else if (this.selectedFilePath) {
+        this.loadFileContent();
+      }
+      if (this.monacoEditor) {
+        this.monacoEditor.layout();
+      }
+      this.cdRef.detectChanges();
+    }, 0);
+  }
+
+  public revertAiChange(changeOverride?: AiFileChange | null): void {
+    const target = changeOverride || this.activeAiDiff || this.activeTab?.aiDiff;
+    if (!target || !target.path) return;
+    const repo = target.repo || this.selectedRepoFolder || this.projectId;
+    if (!repo) return;
+
+    if (target.action === 'created') {
+      if (!confirm(`Revert AI creation by deleting '${target.path}' from '${repo}'?`)) {
+        return;
+      }
+      this.restService.deleteGitFile$(repo, target.path).subscribe({
+        next: () => {
+          if (typeof this.state.clearLatestAiFileChange === 'function') {
+            this.state.clearLatestAiFileChange(repo, target.path);
+          }
+          const tab = this.openTabs.find(t => t.key === this.makeTabKey(repo, target.path));
+          if (tab) {
+            tab.isDirty = false;
+            tab.aiDiff = null;
+            this.closeTab(tab);
+          } else {
+            this.activeAiDiff = null;
+          }
+          this.loadWorkspaceFiles(repo, repo === this.selectedRepoFolder);
+          this.loadGitStatus();
+          this.snackBar.open(`Reverted newly created file '${target.path}'`, 'Dismiss', { duration: 4000 });
+        },
+        error: (err) => {
+          this.snackBar.open(`Revert failed: ${err?.error?.error || err?.message}`, 'Dismiss', { duration: 5000 });
+        }
+      });
+      return;
+    }
+
+    const confirmMsg = target.action === 'deleted'
+      ? `Restore AI-deleted file '${target.path}' from its before snapshot?`
+      : `Revert AI edits to '${target.path}' back to its before snapshot?`;
+    if (!confirm(confirmMsg)) {
+      return;
+    }
+    this.restService.saveGitFile$(repo, target.path, target.before || '').subscribe({
+      next: () => {
+        if (typeof this.state.clearLatestAiFileChange === 'function') {
+          this.state.clearLatestAiFileChange(repo, target.path);
+        }
+        const tab = this.openTabs.find(t => t.key === this.makeTabKey(repo, target.path));
+        if (tab) {
+          tab.content = target.before || '';
+          tab.savedContent = target.before || '';
+          tab.isDirty = false;
+          tab.loaded = true;
+          tab.aiDiff = null;
+        }
+        this.activeAiDiff = null;
+        this.activeFileContent = target.before || '';
+        this.setMarkdownPreview(this.activeFileContent);
+        this.viewMode = 'editor';
+        this.cdRef.detectChanges();
+        setTimeout(() => {
+          if (this.isDestroyed) return;
+          this.initMonaco();
+          this.updateSingleEditorModel();
+          if (this.monacoEditor) this.monacoEditor.layout();
+          this.loadWorkspaceFiles(repo, repo === this.selectedRepoFolder);
+          this.loadGitStatus();
+          this.cdRef.detectChanges();
+        }, 0);
+        this.snackBar.open(`Reverted AI changes to '${target.path}'`, 'Dismiss', { duration: 4000 });
+      },
+      error: (err) => {
+        this.snackBar.open(`Revert failed: ${err?.error?.error || err?.message}`, 'Dismiss', { duration: 5000 });
+      }
+    });
+  }
 
   public get compareSourceLabel(): string {
     if (!this.compareSource) return '';
@@ -149,23 +591,46 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
     }
   }
 
+  private _orderedWorkspacesKey: string = '';
+  private _orderedWorkspacesCache: WorkspaceState[] = [];
+
   public get orderedWorkspaces(): WorkspaceState[] {
-    this.syncWorkspacesFromLocalRepos();
-    const list = Object.values(this.workspaceMap);
     const db = (this.selectedDbConnection || '').toLowerCase();
     const links = this.getEffectiveLinks();
+    const key = [
+      db,
+      this.memoryRepoName,
+      this.localRepos.map(r => r.folderName).join(','),
+      Object.keys(this.workspaceMap).sort().join(','),
+      links.map(l => `${l.db}:${l.repo}:${l.role}`).join('|')
+    ].join('#');
+
+    if (key === this._orderedWorkspacesKey && this._orderedWorkspacesCache.length === Object.keys(this.workspaceMap).length) {
+      return this._orderedWorkspacesCache;
+    }
+
+    this.syncWorkspacesFromLocalRepos();
+    const list = Object.values(this.workspaceMap);
     const linkedRank = (folderName: string): number => {
       if (links.some(l => l.repo === folderName && l.db.toLowerCase() === db)) return 0;
       if (links.some(l => l.repo === folderName && l.db === '*')) return 1;
       if (folderName === this.memoryRepoName) return 2;
       return 3;
     };
-    return list.sort((a, b) => {
+    this._orderedWorkspacesCache = list.sort((a, b) => {
       const ra = linkedRank(a.folderName);
       const rb = linkedRank(b.folderName);
       if (ra !== rb) return ra - rb;
       return a.folderName.localeCompare(b.folderName);
     });
+    this._orderedWorkspacesKey = [
+      db,
+      this.memoryRepoName,
+      this.localRepos.map(r => r.folderName).join(','),
+      Object.keys(this.workspaceMap).sort().join(','),
+      links.map(l => `${l.db}:${l.repo}:${l.role}`).join('|')
+    ].join('#');
+    return this._orderedWorkspacesCache;
   }
 
   public getRepoRoleForCurrentDb(repoName: string): string | null {
@@ -288,13 +753,15 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
           const paramFile = this.route.snapshot.queryParams['file'];
           if (paramFile && this.projectFiles.includes(paramFile)) {
             this.selectedFilePath = paramFile;
-          } else if (this.selectedFilePath && this.projectFiles.includes(this.selectedFilePath)) {
-            // keep
-          } else if (!this.selectedFilePath && this.projectFiles.length > 0) {
-            this.selectedFilePath = this.projectFiles[0];
           }
           this.loadBranches();
-          if (this.selectedFilePath && this.projectFiles.includes(this.selectedFilePath)) {
+          const activeTabAlreadyLoaded =
+            this.selectedFilePath &&
+            this.activeTab &&
+            this.activeTab.repo === repoName &&
+            this.activeTab.path === this.selectedFilePath &&
+            this.activeTab.loaded;
+          if (this.selectedFilePath && this.projectFiles.includes(this.selectedFilePath) && !activeTabAlreadyLoaded) {
             this.openFile(this.selectedFilePath);
           } else {
             this.isLoading = false;
@@ -402,17 +869,36 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
     }
   }
 
-  public openFileInWorkspace(repoName: string, filePath: string, mode: 'editor' | 'diff' = 'editor'): void {
+  public openFileInWorkspace(
+    repoName: string,
+    filePath: string,
+    mode: 'editor' | 'diff' = 'editor',
+    mdModeOverride?: 'edit' | 'split' | 'preview'
+  ): void {
     if (!repoName || !filePath) return;
+    this.snapshotActiveTabBuffer();
     this.activeCompare = null;
+    this.activeAiDiff = null;
     if (this.selectedRepoFolder !== repoName) {
       this.activateWorkspace(repoName, false);
     }
-    if (this.viewMode !== mode) {
+    const modeChanged = this.viewMode !== mode;
+    if (modeChanged) {
       this.viewMode = mode;
-      this.initMonaco();
     }
-    this.openFile(filePath);
+    this.openFile(filePath, { mdMode: mdModeOverride, forceReload: mode === 'diff' });
+    if (modeChanged) {
+      this.cdRef.detectChanges();
+      setTimeout(() => {
+        if (this.isDestroyed) return;
+        this.initMonaco();
+        if (this.monacoEditor) {
+          this.monacoEditor.layout();
+        } else if (this.diffEditor) {
+          this.diffEditor.layout();
+        }
+      }, 0);
+    }
   }
 
   public selectForCompare(repoName: string, filePath: string): void {
@@ -585,6 +1071,20 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
         if (this.compareSource && this.compareSource.repo === repoName && this.compareSource.path === filePath) {
           this.compareSource = { repo: repoName, path: newPath };
         }
+        const oldKey = this.makeTabKey(repoName, filePath);
+        const renamedTab = this.openTabs.find(t => t.key === oldKey);
+        if (renamedTab) {
+          this.disposeTabMonacoModel(repoName, filePath);
+          const newKey = this.makeTabKey(repoName, newPath);
+          const parts = newPath.split('/');
+          renamedTab.key = newKey;
+          renamedTab.path = newPath;
+          renamedTab.name = parts[parts.length - 1] || newPath;
+          renamedTab.isMarkdown = newPath.toLowerCase().endsWith('.md') || newPath.toLowerCase().endsWith('.markdown');
+          if (this.activeTabKey === oldKey) {
+            this.activeTabKey = newKey;
+          }
+        }
         const wasOpen = repoName === this.selectedRepoFolder && filePath === this.selectedFilePath;
         if (wasOpen) {
           this.selectedFilePath = newPath;
@@ -631,45 +1131,97 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
     return !!(this.gitStatus?.hasRemote);
   }
 
-  public get linkedReposForCurrentDb(): Array<{ folderName: string; role?: string; isMemoryRepo?: boolean }> {
+  private _repoListsKey: string = '';
+  private _linkedReposCache: Array<{ folderName: string; role?: string; isMemoryRepo?: boolean }> = [];
+  private _otherReposCache: Array<{ folderName: string; isMemoryRepo?: boolean }> = [];
+  private _dbListsKey: string = '';
+  private _linkedDbsCache: Array<{ endpoint: string; description: string; role?: string }> = [];
+  private _otherDbsCache: Array<{ endpoint: string; description: string }> = [];
+
+  private ensureRepoListsCached(): void {
     const db = (this.selectedDbConnection || '').toLowerCase();
-    if (!db) return [];
-    const matchingLinks = this.getEffectiveLinks().filter(l => l.db.toLowerCase() === db || l.db === '*');
+    const links = this.getEffectiveLinks();
+    const key = [
+      db,
+      this.localRepos.map(r => `${r.folderName}:${r.isMemoryRepo ? 1 : 0}`).join(','),
+      links.map(l => `${l.db}:${l.repo}:${l.role}`).join('|')
+    ].join('#');
+    if (key === this._repoListsKey) return;
+    this._repoListsKey = key;
+
+    if (!db) {
+      this._linkedReposCache = [];
+      this._otherReposCache = this.localRepos.map(r => ({ folderName: r.folderName, isMemoryRepo: r.isMemoryRepo }));
+      return;
+    }
+
+    const matchingLinks = links.filter(l => l.db.toLowerCase() === db || l.db === '*');
     const repoMap = new Map<string, string>();
     matchingLinks.forEach(l => {
       if (!repoMap.has(l.repo) || l.db !== '*') {
         repoMap.set(l.repo, l.role);
       }
     });
-    return this.localRepos
+    this._linkedReposCache = this.localRepos
       .filter(r => repoMap.has(r.folderName))
       .map(r => ({ folderName: r.folderName, role: repoMap.get(r.folderName), isMemoryRepo: r.isMemoryRepo }));
-  }
-
-  public get otherReposForCurrentDb(): Array<{ folderName: string; isMemoryRepo?: boolean }> {
-    const linkedSet = new Set(this.linkedReposForCurrentDb.map(r => r.folderName));
-    return this.localRepos
+    const linkedSet = new Set(this._linkedReposCache.map(r => r.folderName));
+    this._otherReposCache = this.localRepos
       .filter(r => !linkedSet.has(r.folderName))
       .map(r => ({ folderName: r.folderName, isMemoryRepo: r.isMemoryRepo }));
   }
 
-  public get linkedDbEndpointsForCurrentRepo(): Array<{ endpoint: string; description: string; role?: string }> {
-    if (!this.selectedRepoFolder || this.isMemoryRepoSelected) return [];
-    const links = this.getEffectiveLinks().filter(l => l.repo === this.selectedRepoFolder);
-    const hasWildcard = links.some(l => l.db === '*');
+  private ensureDbListsCached(): void {
+    const repo = this.selectedRepoFolder || '';
+    const isMem = this.isMemoryRepoSelected;
+    const links = this.getEffectiveLinks();
+    const key = [
+      repo,
+      isMem ? '1' : '0',
+      this.dbEndpoints.map(d => `${d.endpoint}:${d.description}`).join(','),
+      links.map(l => `${l.db}:${l.repo}:${l.role}`).join('|')
+    ].join('#');
+    if (key === this._dbListsKey) return;
+    this._dbListsKey = key;
+
+    if (!repo || isMem) {
+      this._linkedDbsCache = [];
+      this._otherDbsCache = this.dbEndpoints.slice();
+      return;
+    }
+
+    const repoLinks = links.filter(l => l.repo === repo);
+    const hasWildcard = repoLinks.some(l => l.db === '*');
     const dbRoleMap = new Map<string, string>();
-    links.forEach(l => dbRoleMap.set(l.db.toLowerCase(), l.role));
-    return this.dbEndpoints
+    repoLinks.forEach(l => dbRoleMap.set(l.db.toLowerCase(), l.role));
+    this._linkedDbsCache = this.dbEndpoints
       .filter(ep => hasWildcard || dbRoleMap.has(ep.endpoint.toLowerCase()))
       .map(ep => ({
         ...ep,
         role: dbRoleMap.get(ep.endpoint.toLowerCase()) || (hasWildcard ? 'dba' : undefined)
       }));
+    const linkedSet = new Set(this._linkedDbsCache.map(d => d.endpoint));
+    this._otherDbsCache = this.dbEndpoints.filter(ep => !linkedSet.has(ep.endpoint));
+  }
+
+  public get linkedReposForCurrentDb(): Array<{ folderName: string; role?: string; isMemoryRepo?: boolean }> {
+    this.ensureRepoListsCached();
+    return this._linkedReposCache;
+  }
+
+  public get otherReposForCurrentDb(): Array<{ folderName: string; isMemoryRepo?: boolean }> {
+    this.ensureRepoListsCached();
+    return this._otherReposCache;
+  }
+
+  public get linkedDbEndpointsForCurrentRepo(): Array<{ endpoint: string; description: string; role?: string }> {
+    this.ensureDbListsCached();
+    return this._linkedDbsCache;
   }
 
   public get otherDbEndpointsForCurrentRepo(): Array<{ endpoint: string; description: string }> {
-    const linkedSet = new Set(this.linkedDbEndpointsForCurrentRepo.map(d => d.endpoint));
-    return this.dbEndpoints.filter(ep => !linkedSet.has(ep.endpoint));
+    this.ensureDbListsCached();
+    return this._otherDbsCache;
   }
 
   private getEffectiveLinks(): Array<{ db: string; repo: string; role: string }> {
@@ -696,7 +1248,10 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
   public cloneFolderName: string = '';
   public showCloneForm: boolean = false;
 
-  public viewMode: 'editor' | 'diff' = 'editor';
+  public viewMode: 'editor' | 'diff' | 'migration' = 'editor';
+  private lastRouteModeParam: string | null = null;
+  public localRepoNames: string[] = [];
+  public migrationInitialSchema: string = '';
   public projectFiles: string[] = [];
   public filteredFiles: string[] = [];
   public fileTreeNodes: FileTreeNode[] = [];
@@ -710,11 +1265,15 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
   public currentBranch: string = '';
   public availableBranches: string[] = [];
   public newBranchName: string = '';
+  public newBranchBase: string = '';
+  public newBranchPullRebase: boolean = true;
   public showNewBranchInput: boolean = false;
   public newFilePath: string = '';
   public showNewFileInput: boolean = false;
   @ViewChild('newFileInputRef', { static: false }) newFileInputRef?: ElementRef<HTMLInputElement>;
   @ViewChild('confirmDeleteDialog', { static: false }) confirmDeleteDialog?: TemplateRef<any>;
+  @ViewChild('newBranchDialog', { static: true }) newBranchDialog?: TemplateRef<any>;
+  private activeNewBranchDialogRef: any = null;
   @ViewChild('workbenchToolbarTpl', { static: true }) workbenchToolbarTpl?: TemplateRef<any>;
   @ViewChild('workbenchSidenavTpl', { static: true }) workbenchSidenavTpl?: TemplateRef<any>;
   public commitMessage: string = 'Update codebase and OKF memory documentation';
@@ -730,7 +1289,7 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
 
   // Right sidebar tab state: 'ai' | 'context'
   public rightPanelTab: 'ai' | 'context' = 'ai';
-  public aiPanelWide: boolean = false;
+  public rightPanelHidden: boolean = false;
   public selectedFolderPath: string = '';
   @ViewChild('chatComp', { static: false }) public chatComponent?: any;
 
@@ -756,23 +1315,42 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
     }
     try {
       localStorage.setItem('monaco_word_wrap', this.isWordWrap ? 'true' : 'false');
-    } catch (e) {}
+    } catch (e) { }
     this.cdRef.detectChanges();
+  }
+
+  public setMarkdownPreview(raw: string): void {
+    const text = raw || '';
+    // Strip leading YAML frontmatter block (---\n...\n---) from rendered preview only
+    this.markdownPreviewContent = text.replace(/^\uFEFF?---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/, '');
   }
 
   public setMdViewMode(mode: 'edit' | 'split' | 'preview'): void {
     this.mdViewMode = mode;
-    if (this.monacoEditor) {
-      this.markdownPreviewContent = this.monacoEditor.getValue();
-    } else {
-      this.markdownPreviewContent = this.activeFileContent || '';
+    if (this.activeTab && this.activeTab.isMarkdown) {
+      this.activeTab.mdViewMode = mode;
     }
-    setTimeout(() => {
-      if (this.monacoEditor) {
-        this.monacoEditor.layout();
-      }
-    }, 50);
+    if (this.monacoEditor) {
+      const editorVal = this.monacoEditor.getValue();
+      this.setMarkdownPreview(editorVal || this.activeFileContent || '');
+    } else {
+      this.setMarkdownPreview(this.activeFileContent || '');
+    }
     this.cdRef.detectChanges();
+    if (mode === 'edit' || mode === 'split') {
+      setTimeout(() => {
+        if (this.isDestroyed) return;
+        if (this.monacoLoaded || typeof monaco !== 'undefined') {
+          this.initMonaco();
+        }
+        if (this.monacoEditor) {
+          if (!this.monacoEditor.getValue() && this.activeFileContent) {
+            this.updateSingleEditorModel();
+          }
+          this.monacoEditor.layout();
+        }
+      }, 0);
+    }
   }
 
   public handleMarkdownPreviewClick(event: MouseEvent): void {
@@ -869,14 +1447,44 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
     this.triggerReadmeGeneration('selected');
   }
 
-  public setRightPanelTab(tab: 'ai' | 'context'): void {
-    this.rightPanelTab = tab;
-    this.cdRef.detectChanges();
+  private layoutEditorsSoon(): void {
+    setTimeout(() => {
+      if (this.isDestroyed) return;
+      if (this.monacoEditor) {
+        this.monacoEditor.layout();
+      }
+      if (this.diffEditor) {
+        this.diffEditor.layout();
+      }
+    }, 0);
   }
 
-  public toggleAiPanelWidth(): void {
-    this.aiPanelWide = !this.aiPanelWide;
+  public setRightPanelTab(tab: 'ai' | 'context'): void {
+    const wasHidden = this.rightPanelHidden;
+    this.rightPanelTab = tab;
+    this.rightPanelHidden = false;
     this.cdRef.detectChanges();
+    if (wasHidden) {
+      this.layoutEditorsSoon();
+    }
+  }
+
+  public toggleRightPanelHidden(): void {
+    this.rightPanelHidden = !this.rightPanelHidden;
+    this.cdRef.detectChanges();
+    this.layoutEditorsSoon();
+  }
+
+  public showRightPanel(tab?: 'ai' | 'context'): void {
+    const wasHidden = this.rightPanelHidden;
+    if (tab) {
+      this.rightPanelTab = tab;
+    }
+    this.rightPanelHidden = false;
+    this.cdRef.detectChanges();
+    if (wasHidden) {
+      this.layoutEditorsSoon();
+    }
   }
 
   public toggleFullScreenChat(): void {
@@ -885,26 +1493,63 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
     }
   }
 
+  private _aiContextCache: any = null;
+  private _aiContextKey: string = '';
+  private _aiObjectCache: any = null;
+  private _aiObjectKey: string = '';
+
   get workbenchAiContext(): any {
     const dbObjs = this.currentFileDbObjects || [];
-    return {
+    const contentSlice = this.activeFileContent ? this.activeFileContent.slice(0, 4000) : '';
+    const key = `${this.selectedDbConnection}|${this.selectedRepoFolder}|${this.currentBranch}|${this.selectedFilePath}|${this.selectedNodeDir}|${dbObjs.join(',')}|${contentSlice.length}:${contentSlice.slice(0, 64)}`;
+    if (this._aiContextCache && key === this._aiContextKey && this._aiContextCache.activeFileContent === contentSlice) {
+      return this._aiContextCache;
+    }
+    this._aiContextKey = key;
+    this._aiContextCache = {
       endpoint: this.selectedDbConnection,
       projectId: this.selectedRepoFolder,
       branch: this.currentBranch,
       activeFile: this.selectedFilePath,
       selectedDirectory: this.selectedNodeDir,
       fileDbObjects: dbObjs,
-      activeFileContent: this.activeFileContent ? this.activeFileContent.slice(0, 4000) : ''
+      activeFileContent: contentSlice
     };
+    return this._aiContextCache;
   }
 
   get workbenchAiObject(): any {
     const filename = this.selectedFilePath ? this.selectedFilePath.split('/').pop() : '';
-    return {
+    const dbObjs = this.currentFileDbObjects || [];
+    const key = `${filename || this.selectedRepoFolder}|${this.selectedFilePath}|${dbObjs.join(',')}`;
+    if (this._aiObjectCache && key === this._aiObjectKey) {
+      return this._aiObjectCache;
+    }
+    this._aiObjectKey = key;
+    this._aiObjectCache = {
       objectName: filename || this.selectedRepoFolder,
       filePath: this.selectedFilePath,
-      fileDbObjects: this.currentFileDbObjects
+      fileDbObjects: dbObjs
     };
+    return this._aiObjectCache;
+  }
+
+  public triggerBranchReview(): void {
+    if (!this.selectedRepoFolder) {
+      this.snackBar.open('Please select a Git repository first.', 'Close', { duration: 4000 });
+      return;
+    }
+    this.showRightPanel('ai');
+    const branchLabel = this.currentBranch ? ` on branch '${this.currentBranch}'` : '';
+    const prompt =
+      `Using the Design & Code Review Agent, perform a senior architect review of all changes in repository ` +
+      `'${this.selectedRepoFolder}'${branchLabel}. Summarize the changes, identify cross-file/design inconsistencies, ` +
+      `unused or redundant files, and security vulnerabilities, and recommend prioritized fixes.`;
+    if (this.chatComponent) {
+      this.chatComponent.sendMessage(prompt);
+    } else {
+      this.state.addMessage({ user: 'You', text: prompt });
+    }
   }
 
   public triggerReadmeGeneration(scope: 'selected' | 'repo' | 'directory' = 'selected'): void {
@@ -912,8 +1557,7 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
       this.snackBar.open('Please select a Git repository first.', 'Close', { duration: 4000 });
       return;
     }
-    this.rightPanelTab = 'ai';
-    this.cdRef.detectChanges();
+    this.showRightPanel('ai');
 
     const targetDir = (scope === 'repo') ? '' : this.selectedNodeDir;
 
@@ -936,8 +1580,7 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
       this.snackBar.open('Please select a file to explain.', 'Close', { duration: 4000 });
       return;
     }
-    this.rightPanelTab = 'ai';
-    this.cdRef.detectChanges();
+    this.showRightPanel('ai');
 
     const depsStr = this.currentFileDbObjects && this.currentFileDbObjects.length > 0
       ? ` It references indexed database objects: ${this.currentFileDbObjects.join(', ')}.`
@@ -953,6 +1596,7 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
 
   private monacoEditor: any = null;
   private diffEditor: any = null;
+  private editorHostEl: HTMLDivElement | null = null;
   private monacoModel: any = null;
   private originalModel: any = null;
   private modifiedModel: any = null;
@@ -1019,7 +1663,7 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
   ngOnInit(): void {
     try {
       this.isWordWrap = localStorage.getItem('monaco_word_wrap') === 'true';
-    } catch (e) {}
+    } catch (e) { }
 
     this.route.queryParams.pipe(takeUntil(this.destroy$)).subscribe(params => {
       const url = this.router.url || '';
@@ -1027,18 +1671,29 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
         return;
       }
 
-      let dbParam = params['db'];
-      let projectParam = params['projectId'];
+      const prevDb = this.selectedDbConnection;
+      const prevRepo = this.selectedRepoFolder;
+      const dbParam = params['db'];
+      const projectParam = params['projectId'];
+      const modeParam = params['mode'];
+      const schemaParam = params['schema'];
 
       if (dbParam) {
         this.selectedDbConnection = dbParam;
       }
+      if (schemaParam) {
+        this.migrationInitialSchema = schemaParam;
+      }
+      if (modeParam === 'migration' && modeParam !== this.lastRouteModeParam) {
+        this.viewMode = 'migration';
+      }
+      this.lastRouteModeParam = modeParam || null;
+
+      // Respect explicit projectId in URL (e.g. visulate-memory); only fall back to DB-linked repo when projectId is absent
       if (projectParam) {
         this.projectId = projectParam;
         this.selectedRepoFolder = projectParam;
-      }
-
-      if (this.selectedDbConnection) {
+      } else if (this.selectedDbConnection) {
         const associations = this.getDbRepoAssociations();
         const associatedRepo = associations.dbToRepo[this.selectedDbConnection];
         if (associatedRepo && this.localRepos.some(r => r.folderName === associatedRepo)) {
@@ -1049,17 +1704,22 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
 
       if (params['file']) {
         const fileParam = params['file'];
-        if (fileParam !== this.selectedFilePath) {
+        if (fileParam !== this.selectedFilePath || (projectParam && projectParam !== prevRepo)) {
           this.selectedFilePath = fileParam;
           this.state.setLastSelectedFile(fileParam, this.selectedRepoFolder || this.projectId);
-          if (this.projectFiles && this.projectFiles.length > 0) {
+          if (this.localRepos.length > 0) {
             this.openFile(fileParam);
           }
         }
       }
 
+      // Only reload/sync workspace when DB or explicit repository actually changed (not on file open/close)
       if (this.localRepos.length > 0) {
-        this.syncProjectAssociation();
+        if (projectParam && projectParam !== prevRepo) {
+          this.activateWorkspace(projectParam, false);
+        } else if (!projectParam && dbParam && dbParam !== prevDb) {
+          this.syncProjectAssociation();
+        }
       }
     });
 
@@ -1072,26 +1732,48 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
 
     if (this.state.currentContext$) {
       this.state.currentContext$.pipe(takeUntil(this.destroy$)).subscribe(ctxModel => {
-      if (ctxModel && ctxModel.currentContext) {
-        const db = ctxModel.currentContext.endpoint;
-        if (!db) {
-          return;
-        }
-        if (db !== this.selectedDbConnection) {
-          this.selectedDbConnection = db;
-          const associations = this.getDbRepoAssociations();
-          const associatedRepo = associations.dbToRepo[db];
-          if (associatedRepo && this.localRepos.some(r => r.folderName === associatedRepo)) {
-            this.selectedRepoFolder = associatedRepo;
-            this.projectId = associatedRepo;
-            this.setStatus(`Switched to linked repository '${associatedRepo}' for database '${db}'`, false);
+        if (ctxModel && ctxModel.currentContext) {
+          const db = ctxModel.currentContext.endpoint;
+          if (!db) {
+            return;
           }
-          if ((this.router.url || '').includes('/workbench')) {
-            this.syncProjectAssociation();
+          if (db !== this.selectedDbConnection) {
+            this.selectedDbConnection = db;
+            const associations = this.getDbRepoAssociations();
+            const associatedRepo = associations.dbToRepo[db];
+            if (associatedRepo && this.localRepos.some(r => r.folderName === associatedRepo)) {
+              this.selectedRepoFolder = associatedRepo;
+              this.projectId = associatedRepo;
+              this.setStatus(`Switched to linked repository '${associatedRepo}' for database '${db}'`, false);
+            }
+            if ((this.router.url || '').includes('/workbench')) {
+              this.syncProjectAssociation();
+            }
           }
         }
-      }
-    });
+      });
+    }
+
+    if (this.state.aiFileChanged$) {
+      this.state.aiFileChanged$.pipe(takeUntil(this.destroy$)).subscribe(change => {
+        this.handleAiFileChanged(change);
+      });
+    }
+
+    if (this.state.openAiDiff$) {
+      this.state.openAiDiff$.pipe(takeUntil(this.destroy$)).subscribe(change => {
+        this.openAiFileDiff(change);
+      });
+    }
+
+    if (this.state.openFileRequest$) {
+      this.state.openFileRequest$.pipe(takeUntil(this.destroy$)).subscribe(req => {
+        if (req?.path) {
+          const targetRepo = req.repo || this.selectedRepoFolder || this.projectId;
+          const isMd = req.path.toLowerCase().endsWith('.md') || req.path.toLowerCase().endsWith('.markdown');
+          this.openFileInWorkspace(targetRepo, req.path, 'editor', isMd ? 'preview' : 'edit');
+        }
+      });
     }
 
     this.initWorkbenchData();
@@ -1126,6 +1808,7 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
             }
           }
           this.localRepos = repos.repositories || [];
+          this.localRepoNames = this.localRepos.map(r => r.folderName);
         }
         if (assoc && Array.isArray(assoc.links)) {
           this.associations = assoc.links;
@@ -1234,8 +1917,33 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
       this.modifiedModel.dispose();
       this.modifiedModel = null;
     }
-    if (this.editorContainer && this.editorContainer.nativeElement) {
-      this.editorContainer.nativeElement.innerHTML = '';
+    const containerEl = this.editorContainer?.nativeElement;
+    if (typeof monaco !== 'undefined' && monaco?.editor) {
+      try {
+        if (typeof monaco.editor.getDiffEditors === 'function') {
+          for (const ed of monaco.editor.getDiffEditors()) {
+            const dom = typeof ed.getContainerDomNode === 'function' ? ed.getContainerDomNode() : null;
+            if (!dom || !document.body.contains(dom) || (containerEl && containerEl.contains(dom))) {
+              ed.dispose();
+            }
+          }
+        }
+        if (typeof monaco.editor.getEditors === 'function') {
+          for (const ed of monaco.editor.getEditors()) {
+            const dom = typeof ed.getDomNode === 'function' ? ed.getDomNode() : null;
+            if (!dom || !document.body.contains(dom) || (containerEl && containerEl.contains(dom))) {
+              ed.dispose();
+            }
+          }
+        }
+      } catch (_) { }
+    }
+    if (this.editorHostEl && this.editorHostEl.parentNode) {
+      this.editorHostEl.parentNode.removeChild(this.editorHostEl);
+    }
+    this.editorHostEl = null;
+    if (containerEl) {
+      containerEl.innerHTML = '';
     }
   }
 
@@ -1288,6 +1996,7 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
       next: (res) => {
         this.baseReposDir = res.baseDir || '';
         this.localRepos = res.repositories || [];
+        this.localRepoNames = this.localRepos.map(r => r.folderName);
         const associations = this.getDbRepoAssociations();
         const associatedRepo = this.selectedDbConnection ? associations.dbToRepo[this.selectedDbConnection] : null;
 
@@ -1315,7 +2024,7 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
           dbToRepo: parsed.dbToRepo || {}
         };
       }
-    } catch (_) {}
+    } catch (_) { }
     return { dbToRepo: {} };
   }
 
@@ -1690,16 +2399,17 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
         const paramFile = this.route.snapshot.queryParams['file'];
         if (paramFile && this.projectFiles.includes(paramFile)) {
           this.selectedFilePath = paramFile;
-        } else if (this.selectedFilePath && this.projectFiles.includes(this.selectedFilePath)) {
-          // Keep existing selectedFilePath
-        } else if (this.projectFiles.length > 0) {
-          this.selectedFilePath = this.projectFiles[0];
+        } else if (this.selectedFilePath && !this.projectFiles.includes(this.selectedFilePath)) {
+          // Selected file does not belong to this repository — do not auto-open .gitignore or files[0]
+          if (!this.activeTab || this.activeTab.repo === targetId) {
+            this.selectedFilePath = '';
+          }
         }
 
         this.loadDbMapData();
         this.loadBranches();
         this.loadGitStatus();
-        if (this.selectedFilePath) {
+        if (this.selectedFilePath && this.projectFiles.includes(this.selectedFilePath)) {
           this.openFile(this.selectedFilePath);
         } else {
           this.isLoading = false;
@@ -1778,24 +2488,133 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
     });
   }
 
+  public getDefaultBaseBranch(): string {
+    const branches = this.availableBranches || [];
+    if (branches.includes('main')) return 'main';
+    if (branches.includes('master')) return 'master';
+    return this.currentBranch || branches[0] || '';
+  }
+
+  public get newBranchPreviewCommands(): string[] {
+    const base = (this.newBranchBase || this.currentBranch || 'main').trim();
+    const target = (this.newBranchName || '').trim() || '<new-branch>';
+    const cmds: string[] = [];
+    if (base && base !== this.currentBranch) {
+      cmds.push(`git checkout ${base}`);
+    }
+    if (this.newBranchPullRebase && this.hasConfiguredRemote && base) {
+      cmds.push(`git pull --rebase ${this.activeRemoteName} ${base}`);
+    }
+    cmds.push(`git checkout -b ${target}`);
+    return cmds;
+  }
+
+  public openNewBranchDialog(): void {
+    const targetId = this.selectedRepoFolder || this.projectId;
+    if (!targetId) {
+      this.snackBar.open('Please select a repository first.', 'Dismiss', { duration: 3500 });
+      return;
+    }
+
+    this.newBranchName = '';
+    this.newBranchBase = this.getDefaultBaseBranch();
+    this.newBranchPullRebase = this.hasConfiguredRemote;
+
+    // Ensure branch list is populated if the repo was just activated
+    if ((!this.availableBranches || this.availableBranches.length === 0) && typeof this.restService.getGitBranches$ === 'function') {
+      this.restService.getGitBranches$(targetId).subscribe({
+        next: (res) => {
+          this.currentBranch = res.currentBranch || this.currentBranch;
+          this.availableBranches = res.branches || [];
+          if (!this.newBranchBase) {
+            this.newBranchBase = this.getDefaultBaseBranch();
+          }
+          this.cdRef.detectChanges();
+        },
+        error: () => { }
+      });
+    }
+
+    if (this.newBranchDialog && this.dialog) {
+      const ref = this.dialog.open(this.newBranchDialog, {
+        width: '500px',
+        maxWidth: '95vw'
+      });
+      this.activeNewBranchDialogRef = ref;
+      ref.afterClosed().subscribe((confirmed: boolean) => {
+        this.activeNewBranchDialogRef = null;
+        if (confirmed) {
+          this.createNewBranch();
+        }
+      });
+    } else {
+      this.showNewBranchInput = true;
+      this.cdRef.detectChanges();
+    }
+  }
+
+  public submitNewBranchDialog(): void {
+    if (!this.newBranchName.trim() || this.isLoading) return;
+    if (this.activeNewBranchDialogRef) {
+      this.activeNewBranchDialogRef.close(true);
+    } else {
+      this.createNewBranch();
+    }
+  }
+
+  public openNewBranchBar(toggle: boolean = false): void {
+    if (toggle && this.showNewBranchInput) {
+      this.showNewBranchInput = false;
+      this.cdRef.detectChanges();
+      return;
+    }
+    this.openNewBranchDialog();
+  }
+
   public createNewBranch(): void {
     const targetId = this.selectedRepoFolder || this.projectId;
     if (!targetId || !this.newBranchName.trim()) return;
 
     const branch = this.newBranchName.trim();
-    this.setStatus(`Creating and switching to branch '${branch}'...`, false);
-    this.restService.switchGitBranch$(targetId, branch, true).subscribe({
-      next: () => {
+    const baseBranch = (this.newBranchBase || '').trim() || undefined;
+    const pullRebase = Boolean(this.newBranchPullRebase && this.hasConfiguredRemote);
+    const stepSummary = [
+      baseBranch && baseBranch !== this.currentBranch ? `checkout ${baseBranch}` : null,
+      pullRebase ? `pull --rebase` : null,
+      `checkout -b ${branch}`
+    ].filter(Boolean).join(' → ');
+
+    this.isLoading = true;
+    this.setStatus(`Running ${stepSummary}...`, false);
+    const options = (baseBranch || pullRebase) ? { baseBranch, pullRebase } : undefined;
+    const req$ = options
+      ? this.restService.switchGitBranch$(targetId, branch, true, options)
+      : this.restService.switchGitBranch$(targetId, branch, true);
+
+    req$.subscribe({
+      next: (res) => {
+        this.isLoading = false;
         this.currentBranch = branch;
         this.branchName = branch;
         this.newBranchName = '';
         this.showNewBranchInput = false;
-        this.setStatus(`Created and checked out new branch '${branch}'`, false);
+        const fromNote = res?.baseBranch
+          ? (res?.pulled ? ` from updated '${res.baseBranch}'` : ` from '${res.baseBranch}'`)
+          : '';
+        const msg = `Created and checked out branch '${branch}'${fromNote}`;
+        this.setStatus(msg, false);
+        this.snackBar.open(msg, 'Dismiss', { duration: 4000 });
         this.loadBranches();
+        this.loadGitStatus();
         this.loadProjectFiles();
+        this.cdRef.detectChanges();
       },
       error: (err) => {
-        this.setStatus(`Failed to create branch: ${err.message}`, true);
+        this.isLoading = false;
+        const rawMsg = err?.error?.error || err?.message || 'Unknown error';
+        this.handleGitOperationError('Create Branch', rawMsg);
+        this.snackBar.open(`Create branch failed: ${rawMsg}`, 'Dismiss', { duration: 6000 });
+        this.cdRef.detectChanges();
       }
     });
   }
@@ -1918,23 +2737,14 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
         this.isLoading = false;
         this.setStatus(`Deleted '${filePath}' successfully`, false);
 
-        if (this.selectedFilePath === filePath) {
-          this.selectedFilePath = '';
-          this.activeFileContent = '';
-          this.originalContent = '';
-          this.modifiedContent = '';
-          if (this.monacoEditor) {
-            this.monacoEditor.setValue('');
-          }
-          if ((this.router.url || '').includes('/workbench')) {
-            const currentParams = { ...this.route.snapshot.queryParams };
-            delete currentParams['file'];
-            this.router.navigate([], {
-              relativeTo: this.route,
-              queryParams: currentParams,
-              replaceUrl: true
-            });
-          }
+        const deletedKey = this.makeTabKey(targetId, filePath);
+        const deletedTab = this.openTabs.find(t => t.key === deletedKey);
+        if (deletedTab) {
+          deletedTab.isDirty = false;
+          this.closeTab(deletedTab);
+          this.setStatus(`Deleted '${filePath}' successfully`, false);
+        } else if (this.selectedFilePath === filePath) {
+          this.clearOpenEditorState();
         }
 
         this.loadProjectFiles();
@@ -2007,7 +2817,7 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
     }
     try {
       this.cdRef.detectChanges();
-    } catch (e) {}
+    } catch (e) { }
   }
 
   public expandPathToNode(filePath: string): void {
@@ -2159,31 +2969,58 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
     }
   }
 
-  public openFile(filePath: string): void {
+  public openFile(
+    filePath: string,
+    options?: { mdMode?: 'edit' | 'split' | 'preview'; forceReload?: boolean }
+  ): void {
     if (!filePath) return;
+    this.snapshotActiveTabBuffer();
+
+    const targetRepo = this.selectedRepoFolder || this.projectId || '';
+    const tab = this.ensureTabEntry(targetRepo, filePath, options?.mdMode);
+    this.activeTabKey = tab.key;
     this.selectedFolderPath = '';
     this.selectedFilePath = filePath;
-    if (!this.isMarkdownFile && this.mdViewMode === 'preview') {
+
+    if (tab.isMarkdown) {
+      this.mdViewMode = options?.mdMode || tab.mdViewMode || 'edit';
+      tab.mdViewMode = this.mdViewMode;
+    } else {
       this.mdViewMode = 'edit';
     }
-    this.state.setLastSelectedFile(filePath, this.selectedRepoFolder || this.projectId);
+
+    this.state.setLastSelectedFile(filePath, targetRepo);
     this.updateCurrentFileDbObjects();
-    this.loadFileContent();
+
+    if (this.viewMode === 'editor' && tab.loaded && !options?.forceReload) {
+      this.activeFileContent = tab.content;
+      this.setMarkdownPreview(tab.content);
+      try {
+        this.updateSingleEditorModel();
+      } catch (e) {
+        console.error('Error setting editor model:', e);
+      }
+      this.setStatus(`Switched to ${filePath}`, false);
+      this.cdRef.detectChanges();
+    } else {
+      this.loadFileContent();
+    }
 
     const url = this.router.url || '';
     if (!url.includes('/workbench')) {
       return;
     }
 
-    const targetProject = this.selectedRepoFolder || this.projectId;
     const currentParams = this.route.snapshot.queryParams;
-    if (currentParams['file'] !== filePath || currentParams['projectId'] !== targetProject || currentParams['db'] !== this.selectedDbConnection) {
+    const shouldClearMode = this.viewMode !== 'migration' && currentParams['mode'] === 'migration';
+    if (currentParams['file'] !== filePath || currentParams['projectId'] !== targetRepo || currentParams['db'] !== this.selectedDbConnection || shouldClearMode) {
       this.router.navigate([], {
         relativeTo: this.route,
         queryParams: {
           db: this.selectedDbConnection,
           file: filePath,
-          projectId: targetProject
+          projectId: targetRepo,
+          ...(shouldClearMode ? { mode: null } : {})
         },
         queryParamsHandling: 'merge',
         replaceUrl: true
@@ -2212,24 +3049,46 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
     this.isLoading = true;
     this.setStatus(`Loading ${this.selectedFilePath}...`, false);
 
+    const requestedPath = this.selectedFilePath;
     if (this.viewMode === 'editor') {
-      this.restService.getGitFile$(targetId, this.selectedFilePath).subscribe({
+      this.restService.getGitFile$(targetId, requestedPath).subscribe({
         next: (res) => {
-          this.activeFileContent = res.content || '';
-          this.markdownPreviewContent = this.activeFileContent;
-          try {
-            this.updateSingleEditorModel();
-          } catch (e) {
-            console.error('Error setting editor model:', e);
+          const loadedContent = res.content || '';
+          const tab = this.openTabs.find(t => t.key === this.makeTabKey(targetId, requestedPath));
+          if (tab) {
+            tab.content = loadedContent;
+            tab.savedContent = loadedContent;
+            tab.isDirty = false;
+            tab.loaded = true;
+          }
+          if (this.selectedFilePath === requestedPath) {
+            this.activeFileContent = loadedContent;
+            this.setMarkdownPreview(this.activeFileContent);
+            try {
+              this.updateSingleEditorModel();
+            } catch (e) {
+              console.error('Error setting editor model:', e);
+            }
           }
           this.isLoading = false;
-          this.setStatus(`Loaded ${this.selectedFilePath}`, false);
+          this.setStatus(`Loaded ${requestedPath}`, false);
+          this.cdRef.detectChanges();
         },
         error: (err) => {
           this.setStatus(`Error loading file: ${err.message}`, true);
           this.isLoading = false;
         }
       });
+    } else if (this.activeAiDiff) {
+      this.originalContent = this.activeAiDiff.before || '';
+      this.modifiedContent = this.activeAiDiff.after || '';
+      try {
+        this.updateDiffEditorModels();
+      } catch (e) {
+        console.error('Error setting AI diff models:', e);
+      }
+      this.isLoading = false;
+      this.setStatus(`Loaded AI diff for ${requestedPath}`, false);
     } else {
       // Diff mode
       this.restService.getGitFile$(targetId, this.selectedFilePath, 'HEAD').subscribe({
@@ -2278,14 +3137,85 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
     }
   }
 
-  public toggleViewMode(mode: 'editor' | 'diff'): void {
-    if (this.viewMode === mode && !this.activeCompare) return;
+  public toggleViewMode(mode: 'editor' | 'diff' | 'migration'): void {
+    if (this.viewMode === mode && !this.activeCompare && !this.activeAiDiff) return;
+    this.snapshotActiveTabBuffer();
     if (mode === 'editor') {
       this.activeCompare = null;
+      this.activeAiDiff = null;
+    } else if (mode === 'diff') {
+      this.activeAiDiff = null;
     }
     this.viewMode = mode;
-    this.initMonaco();
-    this.loadFileContent();
+    const url = this.router.url || '';
+    if (url.includes('/workbench') && mode !== 'migration' && this.route.snapshot.queryParams['mode'] === 'migration') {
+      this.router.navigate([], {
+        relativeTo: this.route,
+        queryParams: { mode: null },
+        queryParamsHandling: 'merge',
+        replaceUrl: true
+      });
+    }
+    if (mode === 'migration') {
+      this.cdRef.detectChanges();
+      return;
+    }
+    this.cdRef.detectChanges();
+    setTimeout(() => {
+      if (this.isDestroyed) return;
+      this.initMonaco();
+      if (this.selectedFilePath) {
+        this.loadFileContent();
+      }
+      if (this.monacoEditor) {
+        this.monacoEditor.layout();
+      } else if (this.diffEditor) {
+        this.diffEditor.layout();
+      }
+    }, 0);
+  }
+
+  public setViewMode(mode: 'editor' | 'diff' | 'migration'): void {
+    this.toggleViewMode(mode);
+  }
+
+  public onModernizationOpenDocument(event: { repo: string; path: string; mdMode?: 'edit' | 'preview' }): void {
+    if (!event?.repo || !event?.path) return;
+    const desiredMdMode: 'edit' | 'preview' = event.path.toLowerCase().endsWith('.md')
+      ? (event.mdMode || 'preview')
+      : 'edit';
+    this.openFileInWorkspace(event.repo, event.path, 'editor', desiredMdMode);
+  }
+
+  public onModernizationBranchChanged(event: { repo: string; branch: string }): void {
+    if (!event?.repo) return;
+    this.setStatus(`Switched '${event.repo}' to branch '${event.branch}'.`, false);
+    this.loadWorkspaceFiles(event.repo, this.selectedRepoFolder === event.repo);
+    this.loadGitStatusForWorkspace(event.repo);
+    if (this.selectedRepoFolder === event.repo) {
+      this.currentBranch = event.branch;
+      this.loadBranches();
+      this.loadGitStatus();
+    }
+  }
+
+  public onModernizationProjectChanged(event: { repo: string; slug: string }): void {
+    if (!event?.repo) return;
+    this.loadWorkspaceFiles(event.repo, this.selectedRepoFolder === event.repo);
+    this.loadGitStatusForWorkspace(event.repo);
+    if (this.selectedRepoFolder === event.repo) {
+      this.loadGitStatus();
+    }
+  }
+
+  public onModernizationAskAgent(prompt: string): void {
+    if (!prompt) return;
+    this.showRightPanel('ai');
+    if (this.chatComponent) {
+      this.chatComponent.sendMessage(prompt);
+    } else {
+      this.state.addMessage({ user: 'You', text: prompt });
+    }
   }
 
   private initMonaco(): void {
@@ -2298,46 +3228,69 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
 
   private loadMonacoScript(callback: () => void): void {
     const windowObj = window as any;
-    if (windowObj.monaco) {
+    const runIfAlive = () => {
+      if (this.isDestroyed) return;
       this.monacoLoaded = true;
       callback();
+    };
+
+    if (windowObj.monaco && windowObj.monaco.editor) {
+      runIfAlive();
       return;
     }
-    if (windowObj.require && windowObj.require.config) {
-      try {
-        windowObj.require.config({ paths: { vs: 'https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.45.0/min/vs' } });
-        windowObj.require(['vs/editor/editor.main'], () => {
-          this.monacoLoaded = true;
-          callback();
-        });
-        return;
-      } catch (e) {
-        console.warn('Require config error:', e);
-      }
+
+    // Deduplicate concurrent loads so Monaco's AMD loader & editor.main are NEVER injected twice
+    // (double-loading registers duplicate global keybindings, causing Backspace to delete 2 chars).
+    if (!windowObj.__visulateMonacoLoadPromise) {
+      windowObj.__visulateMonacoLoadPromise = new Promise<void>((resolve, reject) => {
+        const loadEditorMain = () => {
+          try {
+            windowObj.require.config({ paths: { vs: 'https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.45.0/min/vs' } });
+            windowObj.require(['vs/editor/editor.main'], () => {
+              resolve();
+            }, (err: any) => {
+              reject(err);
+            });
+          } catch (e) {
+            reject(e);
+          }
+        };
+
+        if (windowObj.require && windowObj.require.config) {
+          loadEditorMain();
+          return;
+        }
+
+        const existingScript = document.querySelector('script[data-visulate-monaco-loader="true"]') as HTMLScriptElement | null;
+        if (existingScript) {
+          existingScript.addEventListener('load', loadEditorMain, { once: true });
+          existingScript.addEventListener('error', (err) => reject(err), { once: true });
+          return;
+        }
+
+        const loaderScript = document.createElement('script');
+        loaderScript.type = 'text/javascript';
+        loaderScript.setAttribute('data-visulate-monaco-loader', 'true');
+        loaderScript.src = 'https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.45.0/min/vs/loader.js';
+        loaderScript.onload = loadEditorMain;
+        loaderScript.onerror = (err) => reject(err);
+        document.body.appendChild(loaderScript);
+      }).catch((err: any) => {
+        windowObj.__visulateMonacoLoadPromise = null;
+        throw err;
+      });
     }
 
-    const loaderScript = document.createElement('script');
-    loaderScript.type = 'text/javascript';
-    loaderScript.src = 'https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.45.0/min/vs/loader.js';
-    loaderScript.onload = () => {
-      try {
-        windowObj.require.config({ paths: { vs: 'https://cdnjs.cloudflare.com/ajax/libs/monaco-editor/0.45.0/min/vs' } });
-        windowObj.require(['vs/editor/editor.main'], () => {
-          this.monacoLoaded = true;
-          callback();
-        });
-      } catch (e) {
-        console.warn('Monaco require error:', e);
-        this.monacoLoaded = false;
-        this.isLoading = false;
+    windowObj.__visulateMonacoLoadPromise.then(
+      () => runIfAlive(),
+      (err: any) => {
+        console.warn('Monaco CDN script failed to load:', err);
+        if (!this.isDestroyed) {
+          this.monacoLoaded = false;
+          this.isLoading = false;
+        }
       }
-    };
-    loaderScript.onerror = (err) => {
-      console.warn('Monaco CDN script failed to load:', err);
-      this.monacoLoaded = false;
-      this.isLoading = false;
-    };
-    document.body.appendChild(loaderScript);
+    );
   }
 
   private detectLanguage(filename: string): string {
@@ -2397,37 +3350,76 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
   }
 
   private setupMonacoEditor(): void {
-    if (!this.editorContainer || !this.editorContainer.nativeElement) return;
+    if (this.isDestroyed || !this.editorContainer || !this.editorContainer.nativeElement) return;
+    const containerEl = this.editorContainer.nativeElement;
 
     this.registerCustomThemes();
 
     if (this.viewMode === 'editor' && this.monacoEditor) {
-      this.updateSingleEditorModel();
-      this.updateMonacoTheme();
-      return;
+      const domNode = typeof this.monacoEditor.getDomNode === 'function' ? this.monacoEditor.getDomNode() : null;
+      if (domNode && containerEl.contains(domNode)) {
+        this.updateSingleEditorModel();
+        this.updateMonacoTheme();
+        this.monacoEditor.layout();
+        return;
+      }
     }
     if (this.viewMode === 'diff' && this.diffEditor) {
-      this.updateDiffEditorModels();
-      this.updateMonacoTheme();
-      return;
+      const domNode = typeof this.diffEditor.getDomNode === 'function' ? this.diffEditor.getDomNode() : null;
+      if (domNode && containerEl.contains(domNode)) {
+        this.updateDiffEditorModels();
+        this.updateMonacoTheme();
+        this.diffEditor.layout();
+        return;
+      }
     }
 
     this.disposeEditors();
 
+    // Always mount each new Monaco editor/diffEditor on a brand-new child host element.
+    // Workaround for microsoft/monaco-editor#4370: disposing a DiffEditor leaves stale DOM
+    // keydown listeners attached to its parent node, causing Backspace to delete 2 characters
+    // if a subsequent editor is created directly on the same container element.
+    const hostEl = document.createElement('div');
+    hostEl.className = 'monaco-editor-host';
+    hostEl.style.width = '100%';
+    hostEl.style.height = '100%';
+    hostEl.setAttribute('data-monaco-mode', this.viewMode);
+    containerEl.appendChild(hostEl);
+    this.editorHostEl = hostEl;
+
     const currentTheme = this.isDarkMode ? 'visulate-dark' : 'visulate-light';
 
     if (this.viewMode === 'editor') {
-      this.monacoEditor = monaco.editor.create(this.editorContainer.nativeElement, {
+      this.monacoEditor = monaco.editor.create(hostEl, {
         theme: currentTheme,
         automaticLayout: true,
         wordWrap: this.isWordWrap ? 'on' : 'off',
         minimap: { enabled: true },
-        scrollBeyondLastLine: false
+        scrollBeyondLastLine: false,
+        editContext: false
       });
 
       this.monacoEditor.onDidChangeModelContent(() => {
-        if (this.isMarkdownFile) {
-          this.markdownPreviewContent = this.monacoEditor.getValue();
+        if (this.isUpdatingModelProgrammatically) return;
+        const val = this.monacoEditor.getValue();
+        const tab = this.activeTab;
+        let needsCd = false;
+        if (tab) {
+          const prevDirty = tab.isDirty;
+          tab.content = val;
+          if (tab.loaded) {
+            tab.isDirty = tab.content !== tab.savedContent;
+          }
+          if (tab.isDirty !== prevDirty) {
+            needsCd = true;
+          }
+        }
+        if (this.isMarkdownFile && this.mdViewMode !== 'edit') {
+          this.setMarkdownPreview(val);
+          needsCd = true;
+        }
+        if (needsCd) {
           this.cdRef.detectChanges();
         }
       });
@@ -2438,12 +3430,13 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
         this.saveDraft();
       });
     } else {
-      this.diffEditor = monaco.editor.createDiffEditor(this.editorContainer.nativeElement, {
+      this.diffEditor = monaco.editor.createDiffEditor(hostEl, {
         theme: currentTheme,
         automaticLayout: true,
         wordWrap: this.isWordWrap ? 'on' : 'off',
         originalEditable: false,
-        readOnly: false
+        readOnly: false,
+        editContext: false
       });
 
       this.updateDiffEditorModels();
@@ -2475,25 +3468,31 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
     if (!this.monacoEditor) return;
 
     const lang = this.detectLanguage(this.selectedFilePath);
+    const safeRepo = (this.selectedRepoFolder || this.projectId || 'default').replace(/[^a-zA-Z0-9._-]/g, '_');
     const safePath = (this.selectedFilePath || 'untitled').replace(/[^a-zA-Z0-9._-]/g, '_');
-    const uri = monaco.Uri.parse(`inmemory://workbench/${safePath}`);
+    const uri = monaco.Uri.parse(`inmemory://workbench/${safeRepo}/${safePath}`);
 
+    this.isUpdatingModelProgrammatically = true;
     try {
       let model = monaco.editor.getModel(uri);
       if (!model) {
         model = monaco.editor.createModel(this.activeFileContent || '', lang, uri);
       } else {
-        model.setValue(this.activeFileContent || '');
+        if (model.getValue() !== (this.activeFileContent || '')) {
+          model.setValue(this.activeFileContent || '');
+        }
         monaco.editor.setModelLanguage(model, lang);
       }
 
       this.monacoEditor.setModel(model);
-      this.markdownPreviewContent = this.activeFileContent || '';
+      this.setMarkdownPreview(this.activeFileContent || '');
     } catch (e) {
       console.warn('Fallback monaco model creation:', e);
       const fallbackModel = monaco.editor.createModel(this.activeFileContent || '', lang);
       this.monacoEditor.setModel(fallbackModel);
-      this.markdownPreviewContent = this.activeFileContent || '';
+      this.setMarkdownPreview(this.activeFileContent || '');
+    } finally {
+      this.isUpdatingModelProgrammatically = false;
     }
 
     setTimeout(() => {
@@ -2542,11 +3541,23 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
 
     this.setStatus('Saving file to workspace...', false);
 
-    this.restService.saveGitFile$(targetId, this.selectedFilePath, contentToSave).subscribe({
+    const savedPath = this.selectedFilePath;
+    this.restService.saveGitFile$(targetId, savedPath, contentToSave).subscribe({
       next: () => {
-        this.setStatus(`Successfully saved ${this.selectedFilePath}`, false);
+        const tab = this.openTabs.find(t => t.key === this.makeTabKey(targetId, savedPath));
+        if (tab) {
+          tab.content = contentToSave;
+          tab.savedContent = contentToSave;
+          tab.isDirty = false;
+          tab.loaded = true;
+        }
+        if (this.activeAiDiff && this.activeAiDiff.repo === targetId && this.activeAiDiff.path === savedPath) {
+          this.activeAiDiff = { ...this.activeAiDiff, after: contentToSave };
+        }
+        this.setStatus(`Successfully saved ${savedPath}`, false);
         this.loadDbMapData();
         this.loadGitStatus();
+        this.cdRef.detectChanges();
       },
       error: (err) => {
         this.setStatus(`Error saving file: ${err.message}`, true);
@@ -2896,7 +3907,7 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
     this.showAuthAction = isAuth;
     try {
       this.cdRef.detectChanges();
-    } catch (e) {}
+    } catch (e) { }
 
     if (!error && msg) {
       this.statusTimer = setTimeout(() => {
@@ -2904,7 +3915,7 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
         this.showAuthAction = false;
         try {
           this.cdRef.detectChanges();
-        } catch (e) {}
+        } catch (e) { }
       }, 3000);
     }
   }

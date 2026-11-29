@@ -181,10 +181,32 @@ def get_mcp_urls():
 
 def get_ai_timeout() -> int:
     """
-    Get the AI session timeout in seconds.
+    Get the AI foreground streaming timeout in seconds.
     Default: 240 seconds (to provide a safety buffer before GCP Load Balancer's 300s limit).
     """
     return int(os.getenv("VISULATE_AI_TIMEOUT", "240"))
+
+
+def get_ai_auto_background_seconds() -> int:
+    """
+    Seconds after which a long-running foreground streaming task automatically switches
+    to background mode (prior to the 240s foreground timeout and 300s load-balancer timeout).
+    Default: VISULATE_AI_TIMEOUT - 30 (i.e. 210s when VISULATE_AI_TIMEOUT=240).
+    """
+    fg_timeout = get_ai_timeout()
+    default_val = max(1, fg_timeout - 30) if fg_timeout > 30 else max(1, fg_timeout - 5)
+    raw = os.getenv("VISULATE_AI_AUTO_BACKGROUND_SECONDS")
+    if raw is None or not raw.strip():
+        return default_val
+    return max(1, int(raw))
+
+
+def get_ai_background_timeout() -> int:
+    """
+    Get the AI background/detached job timeout ceiling in seconds.
+    Default: 1800 seconds (30 minutes).
+    """
+    return int(os.getenv("VISULATE_AI_BACKGROUND_TIMEOUT", "1800"))
 
 def get_max_attachments() -> int:
     """

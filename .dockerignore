@@ -12,4 +12,12 @@ htmlcov/
 dist/
 build/
 *.egg-info/
-node_modules/\n**/node_modules/\n.venv/\n**/ .venv/\nvenv/\n**/venv/\ndownloads/\n**/downloads/\n.git/
+node_modules/
+**/node_modules/
+.venv/
+**/.venv/
+venv/
+**/venv/
+downloads/
+**/downloads/
+.git/

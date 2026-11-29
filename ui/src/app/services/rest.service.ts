@@ -57,6 +57,10 @@ export class RestService {
     this.cache.set(key, value);
   }
 
+  public clearDatabaseCache(): void {
+    this.cache.clear();
+  }
+
   /**
    * Makes requests to API server
    *
@@ -67,13 +71,15 @@ export class RestService {
   /**
    * Gets a list of database endpoints + object type summary
    */
-  public getEndpoints$(filter: string = '*'): Observable<EndpointListModel> {
+  public getEndpoints$(filter: string = '*', forceRefresh: boolean = false): Observable<EndpointListModel> {
     const url = `${environment.apiBase}/?filter=${filter}`;
-    const cached = this.getFromCache(url);
-    if (cached) {
-      return of<EndpointListModel>(cached as EndpointListModel);
+    if (!forceRefresh) {
+      const cached = this.getFromCache(url);
+      if (cached) {
+        return of<EndpointListModel>(cached as EndpointListModel);
+      }
     }
-    const filterParam: any = { filter };
+    const filterParam: any = forceRefresh ? { filter, refresh: 'true' } : { filter };
     return this.http.get<EndpointListModel>(`${environment.apiBase}/`, { params: filterParam }).pipe(
       map(data => new EndpointListModel().deserialize(data)),
       tap(data => this.addToCache(url, data))
@@ -85,12 +91,15 @@ export class RestService {
    * @param endpoint - the database endpoint
    */
   public getDatabaseProperties$(
-    endpoint: string
+    endpoint: string,
+    forceRefresh: boolean = false
   ): Observable<DatabaseObjectModel> {
     const url = `${environment.apiBase}/${endpoint}`;
-    const cached = this.getFromCache(url);
-    if (cached) {
-      return of<DatabaseObjectModel>(cached as DatabaseObjectModel);
+    if (!forceRefresh) {
+      const cached = this.getFromCache(url);
+      if (cached) {
+        return of<DatabaseObjectModel>(cached as DatabaseObjectModel);
+      }
     }
     return this.http.get<DatabaseObjectModel>(url).pipe(
       map(data => new DatabaseObjectModel().deserialize(data)),
@@ -107,12 +116,15 @@ export class RestService {
   public getSchemaProperties$(
     endpoint: string,
     owner: string,
-    filter: string = '*'
+    filter: string = '*',
+    forceRefresh: boolean = false
   ): Observable<DatabaseObjectModel> {
     const url = `${environment.apiBase}/${endpoint}/${owner}?filter=${filter}`;
-    const cached = this.getFromCache(url);
-    if (cached) {
-      return of<DatabaseObjectModel>(cached as DatabaseObjectModel);
+    if (!forceRefresh) {
+      const cached = this.getFromCache(url);
+      if (cached) {
+        return of<DatabaseObjectModel>(cached as DatabaseObjectModel);
+      }
     }
     const filterParam: any = { filter };
     return this.http.get<DatabaseObjectModel>
@@ -144,14 +156,17 @@ export class RestService {
     owner: string,
     objectType: string,
     objectName: string = '*',
-    objectStatus: string = '*'): Observable<string[]> {
+    objectStatus: string = '*',
+    forceRefresh: boolean = false): Observable<string[]> {
     if (!objectType) {
       throw new Error('Object type is required');
     }
     const url = `${environment.apiBase}/${endpoint}/${owner}/${objectType}/${encodeURIComponent(objectName)}/${objectStatus}`;
-    const cached = this.getFromCache(url);
-    if (cached) {
-      return of<string[]>(cached as string[]);
+    if (!forceRefresh) {
+      const cached = this.getFromCache(url);
+      if (cached) {
+        return of<string[]>(cached as string[]);
+      }
     }
     return this.http.get<string[]>(url).pipe(
       tap(data => this.addToCache(url, data))
@@ -169,11 +184,14 @@ export class RestService {
     endpoint: string,
     owner: string,
     objectType: string,
-    objectName: string): Observable<DatabaseObjectModel> {
+    objectName: string,
+    forceRefresh: boolean = false): Observable<DatabaseObjectModel> {
     const url = `${environment.apiBase}/${endpoint}/${owner}/${objectType}/${encodeURIComponent(objectName)}`;
-    const cached = this.getFromCache(url);
-    if (cached) {
-      return of<DatabaseObjectModel>(cached as DatabaseObjectModel);
+    if (!forceRefresh) {
+      const cached = this.getFromCache(url);
+      if (cached) {
+        return of<DatabaseObjectModel>(cached as DatabaseObjectModel);
+      }
     }
     return this.http.get<DatabaseObjectModel>(url).pipe(
       map(data => new DatabaseObjectModel().deserialize(data)),
@@ -234,7 +252,9 @@ export class RestService {
     onComplete: () => void,
     onError: (error: any) => void,
     onSessionId?: (id: string) => void,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    onJobId?: (jobId: string) => void,
+    onAutoBackgroundAfter?: (seconds: number) => void
   ): Promise<void> {
     const apiUrl = `${environment.aiBase}/`;
     const auth = this.getGitAuth();
@@ -272,10 +292,21 @@ export class RestService {
         throw new Error(`HTTP error! status: ${response.status}`);
       }
 
-      // Capture session ID from header
+      // Capture session ID & job ID from headers
       const sessionId = response.headers.get('X-Session-ID');
       if (sessionId && onSessionId) {
         onSessionId(sessionId);
+      }
+      const jobId = response.headers.get('X-Job-ID');
+      if (jobId && onJobId) {
+        onJobId(jobId);
+      }
+      const autoBgHeader = response.headers.get('X-Auto-Background-After');
+      if (autoBgHeader && onAutoBackgroundAfter) {
+        const parsedSec = parseInt(autoBgHeader, 10);
+        if (!isNaN(parsedSec) && parsedSec > 0) {
+          onAutoBackgroundAfter(parsedSec);
+        }
       }
 
       const reader = response.body.getReader();
@@ -537,8 +568,23 @@ export class RestService {
     });
   }
 
-  switchGitBranch$(projectId: string, branchName: string, createIfMissing: boolean = false): Observable<any> {
-    return this.http.post<any>(`${environment.apiBase}/git/checkout`, { projectId, branchName, createIfMissing }, {
+  switchGitBranch$(
+    projectId: string,
+    branchName: string,
+    createIfMissing: boolean = false,
+    options?: { baseBranch?: string; pullRebase?: boolean; remote?: string }
+  ): Observable<any> {
+    const body: any = { projectId, branchName, createIfMissing };
+    if (options?.baseBranch) {
+      body.baseBranch = options.baseBranch;
+    }
+    if (options?.pullRebase !== undefined) {
+      body.pullRebase = options.pullRebase;
+    }
+    if (options?.remote) {
+      body.remote = options.remote;
+    }
+    return this.http.post<any>(`${environment.apiBase}/git/checkout`, body, {
       headers: this.getGitHeaders()
     });
   }
@@ -561,5 +607,73 @@ export class RestService {
 
   getDbSearch$(objectName: string): Observable<any[]> {
     return this.http.get<any[]>(`${environment.apiBase}/find/${encodeURIComponent(objectName)}`);
+  }
+
+  detachAiJob$(jobId: string): Observable<any> {
+    return this.http.post<any>(
+      `${environment.aiBase}/jobs/${encodeURIComponent(jobId)}/detach`,
+      {},
+      { headers: this.getGitHeaders() }
+    );
+  }
+
+  getAiJobStatus$(jobId: string): Observable<any> {
+    return this.http.get<any>(
+      `${environment.aiBase}/jobs/${encodeURIComponent(jobId)}`,
+      { headers: this.getGitHeaders() }
+    );
+  }
+
+  cancelAiJob$(jobId: string): Observable<any> {
+    return this.http.post<any>(
+      `${environment.aiBase}/jobs/${encodeURIComponent(jobId)}/cancel`,
+      {},
+      { headers: this.getGitHeaders() }
+    );
+  }
+
+  // Git-Backed Migration & Modernization Projects API
+  listModernizationPrograms$(): Observable<any> {
+    return this.http.get<any>(`${environment.apiBase}/modernization/programs`, {
+      headers: this.getGitHeaders()
+    });
+  }
+
+  createModernizationProgram$(payload: any): Observable<any> {
+    return this.http.post<any>(`${environment.apiBase}/modernization/programs`, payload, {
+      headers: this.getGitHeaders()
+    });
+  }
+
+  getModernizationProgram$(repo: string, slug: string): Observable<any> {
+    return this.http.get<any>(`${environment.apiBase}/modernization/programs/${encodeURIComponent(repo)}/${encodeURIComponent(slug)}`, {
+      headers: this.getGitHeaders()
+    });
+  }
+
+  updateModernizationProgram$(repo: string, slug: string, patch: any): Observable<any> {
+    return this.http.patch<any>(`${environment.apiBase}/modernization/programs/${encodeURIComponent(repo)}/${encodeURIComponent(slug)}`, patch, {
+      headers: this.getGitHeaders()
+    });
+  }
+
+  deleteModernizationProgram$(repo: string, slug: string): Observable<any> {
+    return this.http.delete<any>(`${environment.apiBase}/modernization/programs/${encodeURIComponent(repo)}/${encodeURIComponent(slug)}`, {
+      headers: this.getGitHeaders()
+    });
+  }
+
+  checkoutModernizationBranch$(repo: string, slug: string): Observable<any> {
+    return this.http.post<any>(`${environment.apiBase}/modernization/programs/${encodeURIComponent(repo)}/${encodeURIComponent(slug)}/checkout-branch`, {}, {
+      headers: this.getGitHeaders()
+    });
+  }
+
+  checkoutWorkPackageBranch$(repo: string, slug: string, wpId: string): Observable<any> {
+    return this.http.post<any>(
+      `${environment.apiBase}/modernization/programs/${encodeURIComponent(repo)}/${encodeURIComponent(slug)}/work-packages/${encodeURIComponent(wpId)}/branch`,
+      {},
+      { headers: this.getGitHeaders() }
+    );
   }
 }

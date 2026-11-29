@@ -10,7 +10,8 @@ VERSION="3.0"
 # Pull the Docker container images
 # These may fail if the VM has no public IP, but the script will continue
 # if the images were pre-installed in the VM image.
-docker pull docker/compose:latest || echo "Warning: Failed to pull docker/compose"
+# Use official docker:cli (Compose V2) instead of deprecated EOL docker/compose:latest
+docker pull docker:cli || echo "Warning: Failed to pull docker:cli"
 docker pull ${IMAGE_REPO}/visulate-for-oracle:${VERSION} || echo "Warning: Failed to pull visapi"
 docker pull ${IMAGE_REPO}/visulate-for-oracle/ui:${VERSION} || echo "Warning: Failed to pull visui"
 docker pull ${IMAGE_REPO}/visulate-for-oracle/sql:${VERSION} || echo "Warning: Failed to pull vissql"
@@ -177,7 +178,7 @@ services:
       - vissql
       - visapi
     expose:
-      - "10000-10010"
+      - "10000-10012"
     volumes:
       - visulate-downloads:/app/downloads
       - ./repos:/app/repos
@@ -227,7 +228,7 @@ docker run --rm \
   -e GOOGLE_CLOUD_PROJECT \
   -e GOOGLE_CLOUD_LOCATION \
   -e GOOGLE_APPLICATION_CREDENTIALS \
-  docker/compose:latest "$@"
+  docker:cli compose "$@"
 SCRIPT
   chmod +x /home/visulate/docker-compose.sh
 fi
@@ -236,7 +237,7 @@ fi
 if [ ! -f /home/visulate/update-visulate.sh ]; then
   cat << SCRIPT > /home/visulate/update-visulate.sh
 #!/bin/bash
-docker pull docker/compose:latest
+docker pull docker:cli
 docker pull ${IMAGE_REPO}/visulate-for-oracle:${VERSION}
 docker pull ${IMAGE_REPO}/visulate-for-oracle/ui:${VERSION}
 docker pull ${IMAGE_REPO}/visulate-for-oracle/sql:${VERSION}

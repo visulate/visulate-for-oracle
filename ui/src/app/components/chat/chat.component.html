@@ -23,6 +23,75 @@
 
 
 
+    <!-- Background Tasks Tray (for parallel detached agent executions) -->
+    @if ((backgroundJobs$ | async); as bgJobs) {
+      @if (bgJobs.length > 0) {
+      <div class="bg-tasks-tray" role="region" aria-label="Background Tasks">
+        <div class="bg-tray-header">
+          <mat-icon class="bg-tray-icon">work_history</mat-icon>
+          <span>Background Tasks ({{ bgJobs.length }})</span>
+        </div>
+        <div class="bg-tray-list">
+          @for (job of bgJobs; track job.jobId) {
+          <div class="bg-task-item" [class.bg-task-running]="job.status === 'running'"
+            [class.bg-task-completed]="job.status === 'completed'"
+            [class.bg-task-failed]="job.status === 'failed' || job.status === 'cancelled'">
+            <div class="bg-task-main">
+              <div class="bg-task-title-row">
+                <span class="bg-task-status-dot" [class.running]="job.status === 'running'"
+                  [class.completed]="job.status === 'completed'"
+                  [class.failed]="job.status === 'failed' || job.status === 'cancelled'"></span>
+                <span class="bg-task-prompt" [title]="job.promptPreview">{{ job.promptPreview }}</span>
+                @if (job.repo) {
+                <span class="bg-task-meta" [title]="job.branch ? (job.repo + ' @ ' + job.branch) : job.repo">
+                  {{ job.repo }}{{ job.branch ? '@' + job.branch : '' }}
+                </span>
+                }
+                <span class="bg-task-timer">{{ formatElapsed(job.elapsedSeconds) }}</span>
+              </div>
+              <div class="bg-task-status-line">
+                <span>{{ job.status === 'failed' && job.error ? job.error : job.currentStatus }}</span>
+              </div>
+            </div>
+            <div class="bg-task-actions">
+              @if (job.fileChanges?.length) {
+              <button mat-button color="accent" type="button" class="bg-task-btn"
+                (click)="openAiFileDiff(job.fileChanges[job.fileChanges.length - 1])"
+                [matTooltip]="'View AI before/after diff (' + job.fileChanges.length + ' file(s) changed)'">
+                Diff ({{ job.fileChanges.length }})
+              </button>
+              }
+              @if (job.status === 'running') {
+              <button mat-button color="warn" type="button" class="bg-task-btn"
+                (click)="cancelBackgroundJob(job.jobId)" matTooltip="Stop background task">
+                Stop
+              </button>
+              }
+              @if (job.status === 'completed' || (job.status === 'failed' && job.fullText)) {
+              <button mat-button color="primary" type="button" class="bg-task-btn"
+                (click)="insertBackgroundJobResult(job.jobId)"
+                [matTooltip]="job.insertedToChat ? 'Insert result into chat again' : 'Insert result into chat'">
+                {{ job.insertedToChat ? 'Inserted' : 'Insert' }}
+              </button>
+              <button mat-icon-button type="button" class="bg-task-icon-btn"
+                (click)="viewBackgroundJobResult(job)" matTooltip="View full result in modal">
+                <mat-icon>open_in_new</mat-icon>
+              </button>
+              }
+              @if (job.status !== 'running') {
+              <button mat-icon-button type="button" class="bg-task-icon-btn"
+                (click)="dismissBackgroundJob(job.jobId)" matTooltip="Dismiss">
+                <mat-icon>close</mat-icon>
+              </button>
+              }
+            </div>
+          </div>
+          }
+        </div>
+      </div>
+      }
+    }
+
     <div class="messages" #messageContainer>
       @if ((messages$ | async)?.length === 0 && !isLoading) {
       <div class="welcome-message">
@@ -59,6 +128,39 @@
               {{ file.name }}
             </button>
           </div>
+          <div class="ai-changes-card" *ngIf="msg.fileChanges?.length">
+            <div class="ai-changes-header">
+              <mat-icon class="ai-changes-icon">difference</mat-icon>
+              <span>AI File Changes ({{ msg.fileChanges.length }})</span>
+            </div>
+            <div class="ai-change-row" *ngFor="let fc of msg.fileChanges">
+              <span class="ai-change-badge"
+                [class.badge-new]="fc.action === 'created'"
+                [class.badge-del]="fc.action === 'deleted'"
+                [class.badge-mod]="fc.action === 'modified'">
+                {{ fc.action === 'created' ? 'NEW' : (fc.action === 'deleted' ? 'DEL' : 'MOD') }}
+              </span>
+              <span class="ai-change-file" [matTooltip]="(fc.repo ? fc.repo + '/' : '') + fc.path">
+                {{ getFileBasename(fc.path) }}
+              </span>
+              <span class="ai-change-stats">
+                <span class="stat-add" *ngIf="fc.addedLines > 0">+{{ fc.addedLines }}</span>
+                <span class="stat-del" *ngIf="fc.removedLines > 0">-{{ fc.removedLines }}</span>
+              </span>
+              <div class="ai-change-actions">
+                <button mat-stroked-button type="button" class="ai-change-btn"
+                  (click)="openAiFileDiff(fc); $event.stopPropagation()"
+                  matTooltip="Compare Before vs. After AI change">
+                  <mat-icon>difference</mat-icon> Diff
+                </button>
+                <button *ngIf="fc.action !== 'deleted'" mat-button type="button" class="ai-change-btn"
+                  (click)="openChangedFile(fc); $event.stopPropagation()"
+                  matTooltip="Open file in a new editor tab">
+                  Open
+                </button>
+              </div>
+            </div>
+          </div>
         </div>
 
         @if (msg.user === 'You') {
@@ -72,11 +174,17 @@
 
     @if (isLoading) {
     <div class="loading-indicator">
-      <p>
-        <span *ngIf="!currentStatus">Working...</span>
-        <span *ngIf="currentStatus">{{currentStatus}}</span>
+      <p class="loading-status-row">
+        <span class="status-text" *ngIf="!currentStatus">Working...</span>
+        <span class="status-text" *ngIf="currentStatus">{{currentStatus}}</span>
         <span class="timer">{{formattedTime}}</span>
-        <button mat-button color="warn" (click)="cancelGeneration()">Stop</button>
+        <button *ngIf="activeJobId && !isDetachingToBackground" mat-button color="primary" type="button"
+          class="bg-action-btn"
+          (click)="moveToBackground()"
+          matTooltip="Move to Background Tasks and continue chatting in parallel (bypasses 5-minute load balancer timeout)">
+          Background
+        </button>
+        <button mat-button color="warn" type="button" (click)="cancelGeneration()">Stop</button>
       </p>
       <mat-progress-bar mode="indeterminate"></mat-progress-bar>
     </div>

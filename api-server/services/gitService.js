@@ -854,13 +854,103 @@ async function getRepoBranches(identifier, userContext = null) {
   };
 }
 
-async function switchBranch(identifier, branchName, createIfMissing = false, userContext = null) {
-  if (!branchName || !/^[0-9A-Za-z._\/-]+$/.test(branchName)) {
+async function switchBranch(identifier, branchName, createIfMissing = false, userContext = null, options = {}) {
+  if (!branchName || !/^[0-9A-Za-z._\/-]+$/.test(branchName) || branchName.startsWith('-')) {
     throw new Error('Invalid branch name: contains unsafe characters');
   }
+  const {
+    baseBranch = null,
+    pullRebase = false,
+    remote = 'origin',
+    authContext = {}
+  } = options || {};
+
+  const cleanBase = baseBranch ? String(baseBranch).trim() : '';
+  if (cleanBase && (!/^[0-9A-Za-z._\/-]+$/.test(cleanBase) || cleanBase.startsWith('-'))) {
+    throw new Error('Invalid base branch name: contains unsafe characters');
+  }
+  const targetRemote = String(remote || 'origin').trim();
+  if (targetRemote && (!/^[a-zA-Z0-9._-]+$/.test(targetRemote) || targetRemote.startsWith('-'))) {
+    throw new Error('Invalid remote name');
+  }
+
   const repoDir = getProjectRepoDir(identifier, userContext);
   if (!repoDir || !fs.existsSync(path.join(repoDir, '.git'))) {
     throw new Error(`Repository folder '${identifier}' does not exist or is not a git repository.`);
+  }
+
+  // Enhanced new-branch workflow: optionally checkout baseBranch -> pull --rebase -> checkout -b branchName
+  if (createIfMissing && (cleanBase || pullRebase)) {
+    const lockPath = getRepoLockPath(repoDir, 'tx');
+    return withFileLock(lockPath, async () => {
+      const startingBranch = await getCurrentBranch(repoDir);
+      const effectiveBase = cleanBase || startingBranch;
+
+      // Ensure working tree has no uncommitted tracked modifications before switching base / rebasing
+      const dirtyCheck = await runGitCommand(repoDir, ['status', '--porcelain', '--untracked-files=no'], { logError: false });
+      if (dirtyCheck.success && dirtyCheck.stdout.trim()) {
+        throw new Error(
+          `You have uncommitted changes on '${startingBranch}'. Commit or discard them before updating '${effectiveBase}' and creating '${branchName}'.`
+        );
+      }
+
+      // Fail early if target branch already exists
+      const existsCheck = await runGitCommand(repoDir, ['show-ref', '--verify', '--quiet', `refs/heads/${branchName}`], { logError: false });
+      if (existsCheck.success) {
+        throw new Error(`Branch '${branchName}' already exists.`);
+      }
+
+      const steps = [];
+      if (effectiveBase && effectiveBase !== startingBranch) {
+        const baseRes = await runGitCommand(repoDir, ['checkout', effectiveBase]);
+        if (!baseRes.success) {
+          throw new Error(baseRes.stderr || baseRes.error || `Failed to checkout base branch '${effectiveBase}'`);
+        }
+        steps.push(`checkout ${effectiveBase}`);
+      }
+
+      let pulled = false;
+      if (pullRebase) {
+        const remoteCheck = await runGitCommand(repoDir, ['remote'], { logError: false });
+        const remotes = remoteCheck.success ? remoteCheck.stdout.split(/\s+/).filter(Boolean) : [];
+        const chosenRemote = remotes.includes(targetRemote) ? targetRemote : remotes[0];
+        if (chosenRemote) {
+          const pullArgs = [];
+          const authHeader = formatGitAuthHeader(authContext);
+          if (authHeader) {
+            pullArgs.push('-c', `http.extraHeader=${authHeader}`);
+          }
+          pullArgs.push('pull', '--rebase', chosenRemote, effectiveBase);
+          const pullRes = await runGitCommand(repoDir, pullArgs, { authContext });
+          if (!pullRes.success) {
+            const rebaseMergeDir = path.join(repoDir, '.git', 'rebase-merge');
+            const rebaseApplyDir = path.join(repoDir, '.git', 'rebase-apply');
+            if (fs.existsSync(rebaseMergeDir) || fs.existsSync(rebaseApplyDir)) {
+              await runGitCommand(repoDir, ['rebase', '--abort'], { logError: false });
+            }
+            throw new Error(
+              pullRes.stderr || pullRes.error || `Failed to pull --rebase '${effectiveBase}' from '${chosenRemote}'`
+            );
+          }
+          pulled = true;
+          steps.push(`pull --rebase ${chosenRemote} ${effectiveBase}`);
+        }
+      }
+
+      const createRes = await runGitCommand(repoDir, ['checkout', '-b', branchName]);
+      if (!createRes.success) {
+        throw new Error(createRes.stderr || createRes.error || `Failed to create branch '${branchName}'`);
+      }
+      steps.push(`checkout -b ${branchName}`);
+
+      return {
+        success: true,
+        branch: branchName,
+        baseBranch: effectiveBase,
+        pulled,
+        steps
+      };
+    });
   }
 
   if (createIfMissing) {
@@ -1735,5 +1825,7 @@ module.exports = {
   getRepoBranches,
   switchBranch,
   formatGitAuthHeader,
-  runGitCommand
+  runGitCommand,
+  withFileLock,
+  getRepoLockPath
 };

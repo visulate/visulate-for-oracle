@@ -1,0 +1,379 @@
+<div class="mod-container">
+  <!-- Top Project Selector & Actions Bar -->
+  <div class="mod-toolbar">
+    <div class="toolbar-group">
+      <label class="field-group">
+        <span class="field-label">Migration / Modernization Project</span>
+        <select class="mod-select project-select" [(ngModel)]="selectedProgramKey" (change)="loadSelectedProgram()"
+          [disabled]="programs.length === 0">
+          <option *ngIf="programs.length === 0" value="">No projects found in local repos</option>
+          <option *ngFor="let p of programs; trackBy: trackByProgramKey" [value]="programKey(p)">
+            {{ p.title }} ({{ p.programRepo }} · {{ p.phase }})
+          </option>
+        </select>
+      </label>
+
+      <button mat-stroked-button type="button" class="compact-btn" (click)="showNewForm = !showNewForm"
+        matTooltip="Start a new Git-backed migration or modernization project">
+        <mat-icon>add</mat-icon> New Project
+      </button>
+
+      <button mat-stroked-button type="button" class="compact-btn" *ngIf="activeProgram"
+        (click)="reviewProjectBranch()" matTooltip="Run Senior Architect Design & Code Review on this project's Git branch">
+        <mat-icon>rate_review</mat-icon> Review Branch
+      </button>
+
+      <button mat-icon-button type="button" (click)="loadPrograms(selectedProgramKey)" matTooltip="Refresh project state from Git workspace">
+        <mat-icon>refresh</mat-icon>
+      </button>
+
+      <button mat-icon-button type="button" color="warn" *ngIf="activeProgram" (click)="deleteActiveProgram()"
+        [disabled]="isBusyAction" matTooltip="Delete project directory">
+        <mat-icon>delete_outline</mat-icon>
+      </button>
+    </div>
+
+    <div class="toolbar-meta" *ngIf="activeProgram">
+      <span class="meta-chip" title="Program Git Repository & Branch">
+        <mat-icon>account_tree</mat-icon>
+        {{ activeProgram.programRepo }} &#64; {{ activeProgram.checkedOutBranch || 'HEAD' }}
+      </span>
+      <span class="meta-chip dialect-chip">
+        {{ activeProgram.manifest.sourceDialect || 'oracle' }} &rarr; {{ activeProgram.manifest.targetDialect || 'postgres' }}
+      </span>
+    </div>
+  </div>
+
+  <!-- Inline Create Project Form -->
+  <div *ngIf="showNewForm" class="new-project-card">
+    <div class="new-project-grid">
+      <label class="field-group">
+        <span class="field-label">Project Title *</span>
+        <input type="text" class="mod-input" placeholder="e.g. Property Management Modernization"
+          [(ngModel)]="newTitle" (input)="suggestBranchFromTitle()" />
+      </label>
+
+      <label class="field-group">
+        <span class="field-label">Project Type</span>
+        <select class="mod-select" [(ngModel)]="newProjectType" (change)="onProjectTypeChange()">
+          <option *ngFor="let pt of projectTypes" [value]="pt.id">{{ pt.label }}</option>
+        </select>
+      </label>
+
+      <label class="field-group">
+        <span class="field-label">Program Git Repo (Deliverables Branch) *</span>
+        <select class="mod-select" [(ngModel)]="newProgramRepo">
+          <option *ngFor="let r of codeRepos; trackBy: trackByRepoName" [value]="r">{{ r }}</option>
+        </select>
+      </label>
+
+      <label class="field-group">
+        <span class="field-label">Initial Git Branch (Optional)</span>
+        <input type="text" class="mod-input" placeholder="e.g. migration/rntmgr2 (leave blank for current branch)" [(ngModel)]="newProgramBranch" />
+      </label>
+
+      <label class="field-group">
+        <span class="field-label">Source Database</span>
+        <select class="mod-select" [(ngModel)]="newSourceDb">
+          <option value="">-- Optional --</option>
+          <option *ngFor="let db of databaseConnections" [value]="db.endpoint">
+            {{ db.endpoint }} ({{ db.description || db.dbType }})
+          </option>
+        </select>
+      </label>
+
+      <label class="field-group">
+        <span class="field-label">Source Schema(s)</span>
+        <input type="text" class="mod-input" placeholder="Optional, comma-separated (e.g. APP_SCHEMA, CORE)" [(ngModel)]="newSourceSchemas" />
+      </label>
+
+      <label class="field-group">
+        <span class="field-label">Target Dialect</span>
+        <select class="mod-select" [(ngModel)]="newTargetDialect">
+          <option *ngFor="let d of targetDialects" [value]="d.id">{{ d.label }}</option>
+        </select>
+      </label>
+
+      <label class="field-group">
+        <span class="field-label">Target Database (Optional)</span>
+        <select class="mod-select" [(ngModel)]="newTargetDb">
+          <option value="">-- None / TBD --</option>
+          <option *ngFor="let db of databaseConnections" [value]="db.endpoint">
+            {{ db.endpoint }} ({{ db.description || db.dbType }})
+          </option>
+        </select>
+      </label>
+
+      <label class="field-group span-2">
+        <span class="field-label">Target Architecture / Notes</span>
+        <input type="text" class="mod-input" placeholder="e.g. Rewrite legacy PHP into modular API services + PostgreSQL"
+          [(ngModel)]="newTargetStack" />
+      </label>
+
+      <label class="field-group span-2">
+        <span class="field-label">Downtime / RPO / RTO Tolerance</span>
+        <input type="text" class="mod-input" placeholder="e.g. Max 2-hour weekend cutover window, zero data loss"
+          [(ngModel)]="newDowntimeNotes" />
+      </label>
+    </div>
+
+    <div class="source-repos-row" *ngIf="codeRepos.length > 0">
+      <span class="field-label">Linked Legacy / Application Repos to Analyze:</span>
+      <div class="repo-checks">
+        <mat-checkbox *ngFor="let r of codeRepos; trackBy: trackByRepoName"
+          [(ngModel)]="newSourceReposMap[r]" color="primary">{{ r }}</mat-checkbox>
+      </div>
+    </div>
+
+    <div class="new-project-actions">
+      <mat-checkbox [(ngModel)]="newCreateBranch" color="primary">
+        Create / checkout program branch immediately
+      </mat-checkbox>
+      <div class="action-buttons">
+        <button mat-button type="button" (click)="showNewForm = false">Cancel</button>
+        <button mat-raised-button color="primary" type="button" (click)="createProgram()"
+          [disabled]="!newProgramRepo || !newTitle.trim() || isBusyAction">
+          Create Project
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <mat-progress-bar *ngIf="isLoading || isBusyAction" mode="indeterminate"></mat-progress-bar>
+
+  <!-- Active Program Workspace -->
+  <div class="mod-body" *ngIf="activeProgram; else emptyStateTpl">
+    <!-- 3-Phase Gated Lifecycle Cards -->
+    <div class="phases-grid">
+      <!-- PHASE 1: DISCOVERY & REQUIREMENTS / SOW -->
+      <div class="phase-card" [class.phase-active]="activeProgram.manifest.phase === 'requirements'"
+        [class.phase-approved]="requirementsStatus === 'approved'">
+        <div class="phase-header">
+          <div>
+            <span class="phase-num">Phase 1</span>
+            <h3>Discovery &amp; Requirements (SOW)</h3>
+          </div>
+          <span class="gate-pill" [ngClass]="'gate-' + requirementsStatus">{{ requirementsStatus | uppercase }}</span>
+        </div>
+
+        <p class="phase-desc">
+          Analyze source DB (schema, PL/SQL, data volumes) &amp; linked repos, confirm scope boundaries, and approve the Statement of Work.
+        </p>
+
+        <div class="phase-actions">
+          <button mat-raised-button color="primary" type="button" class="compact-btn" (click)="runDiscoveryAndDraftSow()">
+            <mat-icon>smart_toy</mat-icon> Discovery &amp; Draft Requirements
+          </button>
+          <button mat-stroked-button type="button" class="compact-btn"
+            *ngIf="activeProgram.manifest.gates?.requirements?.docPath"
+            (click)="openProjectFile(activeProgram.manifest.gates.requirements.docPath, 'edit')">
+            <mat-icon>edit_note</mat-icon> Edit Requirements
+          </button>
+          <button mat-stroked-button type="button" class="compact-btn"
+            *ngIf="requirementsStatus !== 'approved'"
+            (click)="triggerGateAction('requirements', 'approve')" [disabled]="isBusyAction">
+            <mat-icon>check_circle</mat-icon> Approve Requirements
+          </button>
+          <button mat-button type="button" class="compact-btn"
+            *ngIf="requirementsStatus === 'approved'"
+            (click)="triggerGateAction('requirements', 'reopen')" [disabled]="isBusyAction">
+            Reopen
+          </button>
+        </div>
+
+        <div class="enrichment-bar">
+          <span class="enrichment-label" matTooltip="Optional long-running enrichment steps; run in batches to stay within 5-minute request timeouts">
+            <mat-icon>auto_awesome</mat-icon> Enrichment (Approval / Batched):
+          </span>
+          <button mat-button type="button" class="mini-btn" (click)="triggerBatchedComments()">
+            <mat-icon>comment</mat-icon> Table Comments
+          </button>
+          <button mat-button type="button" class="mini-btn" (click)="triggerRepoReadmes()">
+            <mat-icon>description</mat-icon> Repo READMEs
+          </button>
+        </div>
+      </div>
+
+      <!-- PHASE 2: TECHNICAL DESIGNS, DATA MIGRATION & AI PLAN -->
+      <div class="phase-card" [class.phase-active]="activeProgram.manifest.phase === 'design'"
+        [class.phase-approved]="designStatus === 'approved'"
+        [class.phase-locked]="requirementsStatus !== 'approved'">
+        <div class="phase-header">
+          <div>
+            <span class="phase-num">Phase 2</span>
+            <h3>Technical Designs &amp; Plans</h3>
+          </div>
+          <span class="gate-pill" [ngClass]="'gate-' + designStatus">{{ designStatus | uppercase }}</span>
+        </div>
+
+        <p class="phase-desc">
+          Author modular TDDs, volume/downtime-aware Data Migration Plan, and a portable AI-executable Implementation Plan.
+        </p>
+
+        <div class="phase-actions">
+          <button mat-raised-button color="primary" type="button" class="compact-btn"
+            [disabled]="requirementsStatus !== 'approved'"
+            (click)="draftTechnicalDesignsAndPlan()">
+            <mat-icon>architecture</mat-icon> Draft Designs &amp; Plan
+          </button>
+          <button mat-stroked-button type="button" class="compact-btn"
+            [disabled]="requirementsStatus !== 'approved'"
+            (click)="addSubsystemDesignDoc()">
+            <mat-icon>note_add</mat-icon> Add TDD
+          </button>
+          <button mat-stroked-button type="button" class="compact-btn"
+            *ngIf="designStatus !== 'approved'"
+            [disabled]="requirementsStatus !== 'approved' || isBusyAction"
+            (click)="triggerGateAction('design', 'approve')">
+            <mat-icon>check_circle</mat-icon> Approve Design
+          </button>
+          <button mat-button type="button" class="compact-btn"
+            *ngIf="designStatus === 'approved'"
+            (click)="triggerGateAction('design', 'reopen')" [disabled]="isBusyAction">
+            Reopen
+          </button>
+        </div>
+      </div>
+
+      <!-- PHASE 3: ITERATIVE IMPLEMENTATION -->
+      <div class="phase-card" [class.phase-active]="activeProgram.manifest.phase === 'implementation'"
+        [class.phase-locked]="designStatus !== 'approved'">
+        <div class="phase-header">
+          <div>
+            <span class="phase-num">Phase 3</span>
+            <h3>Code &amp; DB Implementation</h3>
+          </div>
+          <span class="gate-pill" [ngClass]="designStatus === 'approved' ? 'gate-approved' : 'gate-locked'">
+            {{ designStatus === 'approved' ? (workPackages.length + ' WORK PKGS') : 'LOCKED' }}
+          </span>
+        </div>
+
+        <p class="phase-desc">
+          Execute work packages iteratively on Git feature branches with Visulate agents or export portable specs to external coding platforms.
+        </p>
+
+        <div class="phase-actions">
+          <button mat-stroked-button color="primary" type="button" class="compact-btn"
+            (click)="updateInstallGuide()"
+            matTooltip="Create or refresh 04-install-guide.md with step-by-step setup & configuration instructions for operators new to the target environment">
+            <mat-icon>menu_book</mat-icon> {{ installGuideFilePath ? 'Update Install Guide' : 'Generate Install Guide' }}
+          </button>
+          <button mat-stroked-button type="button" class="compact-btn"
+            *ngIf="installGuideFilePath"
+            (click)="openProjectFile(installGuideFilePath, 'preview')"
+            matTooltip="Open Environment Setup & Installation Guide in Markdown Preview">
+            <mat-icon>visibility</mat-icon> View Install Guide
+          </button>
+        </div>
+
+        <div class="phase-meta-list">
+          <span><strong>Source:</strong> {{ activeProgram.manifest.sourceDb || 'N/A' }} ({{ (activeProgram.manifest.sourceSchemas || []).join(', ') || 'All' }})</span>
+          <span><strong>Target:</strong> {{ activeProgram.manifest.targetDb || activeProgram.manifest.targetDialect }}</span>
+          <span *ngIf="activeProgram.manifest.sourceRepos?.length"><strong>Repos:</strong> {{ activeProgram.manifest.sourceRepos.join(', ') }}</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Deliverables & Deterministic Baselines -->
+    <div class="section-card">
+      <div class="section-header">
+        <h4><mat-icon>folder_special</mat-icon> Project Deliverables &amp; Deterministic Baselines ({{ activeProgram.files.length }})</h4>
+        <span class="section-hint">Click any document to edit directly in Monaco Markdown Split/Preview or refine via Chat</span>
+      </div>
+
+      <div class="deliverables-list">
+        <div class="deliverable-row" *ngFor="let f of activeProgram.files; trackBy: trackByFilePath">
+          <div class="deliverable-info" (click)="openProjectFile(f.relPath)">
+            <mat-icon class="file-icon">
+              {{ f.projectRelPath.startsWith('03-artifacts/') ? 'analytics' : (f.name.endsWith('.json') ? 'data_object' : 'description') }}
+            </mat-icon>
+            <div class="file-text">
+              <span class="file-path">{{ f.projectRelPath }}</span>
+              <span class="file-sub">{{ activeProgram.programRepo }}/{{ f.relPath }}</span>
+            </div>
+          </div>
+
+          <div class="deliverable-actions">
+            <button mat-stroked-button type="button" class="mini-btn" *ngIf="f.name.endsWith('.md')"
+              (click)="openProjectFile(f.relPath, 'preview')">
+              <mat-icon>visibility</mat-icon> Preview
+            </button>
+            <button mat-stroked-button type="button" class="mini-btn" (click)="openProjectFile(f.relPath, 'edit')">
+              <mat-icon>edit</mat-icon> Edit
+            </button>
+            <button mat-button type="button" class="mini-btn" *ngIf="f.name.endsWith('.md')"
+              (click)="refineDocumentInChat(f.relPath)">
+              <mat-icon>chat</mat-icon> Refine in Chat
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Work Packages Execution Board -->
+    <div class="section-card">
+      <div class="section-header">
+        <h4><mat-icon>checklist</mat-icon> Implementation Work Packages ({{ workPackages.length }})</h4>
+        <span class="section-hint">Populated during Phase 2; self-contained for Visulate agents and external coding platforms</span>
+      </div>
+
+      <div *ngIf="workPackages.length === 0" class="empty-wp">
+        No work packages defined yet. Approve the SOW and run <strong>Draft Designs &amp; Plan</strong> in Phase 2 to generate sequenced, branch-ready work packages.
+      </div>
+
+      <div class="wp-grid" *ngIf="workPackages.length > 0">
+        <div class="wp-card" *ngFor="let wp of workPackages; trackBy: trackByWpId">
+          <div class="wp-header">
+            <div class="wp-title-group">
+              <span class="wp-id">{{ wp.id }}</span>
+              <strong>{{ wp.title }}</strong>
+            </div>
+            <select class="mod-select wp-status-select" [ngModel]="wp.status"
+              (ngModelChange)="onWorkPackageStatusChange(wp, $event)">
+              <option *ngFor="let st of wpStatuses" [value]="st.id">{{ st.label }}</option>
+            </select>
+          </div>
+
+          <p class="wp-summary" *ngIf="wp.summary">{{ wp.summary }}</p>
+
+          <div class="wp-meta">
+            <span><mat-icon>folder</mat-icon> {{ wp.targetRepo || activeProgram.programRepo }}</span>
+            <span><mat-icon>call_split</mat-icon> {{ wp.branch || ('feat/' + wp.id) }}</span>
+            <span *ngIf="wp.scope?.length" class="wp-tags">{{ wp.scope?.join(' · ') }}</span>
+          </div>
+
+          <div class="wp-actions">
+            <button mat-stroked-button type="button" class="mini-btn" (click)="checkoutWorkPackageBranch(wp)"
+              [disabled]="isBusyAction" matTooltip="Create or switch to this work package feature branch">
+              <mat-icon>call_split</mat-icon> Branch
+            </button>
+            <button mat-stroked-button type="button" class="mini-btn" *ngIf="wp.specPath || wp.designDoc"
+              (click)="openProjectFile(wp.specPath || wp.designDoc || '')">
+              <mat-icon>description</mat-icon> Spec
+            </button>
+            <button mat-stroked-button type="button" class="mini-btn" (click)="copyPortableWorkPackagePrompt(wp)"
+              matTooltip="Copy self-contained AI prompt to run in Claude Code, Cursor, Codex, or another platform">
+              <mat-icon>content_copy</mat-icon> Copy AI Brief
+            </button>
+            <button mat-raised-button color="primary" type="button" class="mini-btn"
+              [disabled]="designStatus !== 'approved'"
+              (click)="implementWorkPackage(wp)">
+              <mat-icon>smart_toy</mat-icon> Implement
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <ng-template #emptyStateTpl>
+    <div class="empty-mod">
+      <mat-icon>account_tree</mat-icon>
+      <h3>Git-Backed Migration &amp; Modernization Projects</h3>
+      <p>
+        Create a project above to run deterministic database &amp; codebase discovery, collaborate on a Statement of Work,
+        produce Technical Designs &amp; Data Migration Plans, and execute multi-month implementations across Git branches.
+      </p>
+    </div>
+  </ng-template>
+</div>

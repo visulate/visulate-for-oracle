@@ -39,6 +39,9 @@ RUN rm -rf node_modules
 # STAGE 2: Production Server
 FROM nginx:alpine
 
+# Upgrade Alpine OS packages (e.g. OpenSSL, libcurl) to address base-image CVEs
+RUN apk update && apk upgrade --no-cache
+
 # Copy the nginx configuration file
 # NOTE: The path '/visulate-client/dist/client/browser/assets/nginx.conf'
 # assumes your Angular config places assets directly under 'browser/assets'.

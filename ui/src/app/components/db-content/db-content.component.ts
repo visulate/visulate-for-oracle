@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import { Component, OnInit, OnDestroy, ChangeDetectorRef, ViewChildren, QueryList, ChangeDetectionStrategy } from '@angular/core';
+import { Component, OnInit, OnDestroy, ChangeDetectorRef, ViewChildren, QueryList, ChangeDetectionStrategy, Optional } from '@angular/core';
 import { Router } from '@angular/router';
 import { MediaMatcher } from '@angular/cdk/layout';
 import { RestService } from '../../services/rest.service';
@@ -23,10 +23,11 @@ import { EndpointListModel, EndpointModel } from '../../models/endpoint.model';
 import { CurrentContextModel, ContextBehaviorSubjectModel } from '../../models/current-context.model';
 import { DatabaseObjectModel } from '../../models/database-object.model';
 import { Subject } from 'rxjs';
-import { takeUntil } from 'rxjs/operators';
+import { takeUntil, finalize } from 'rxjs/operators';
 import { environment } from '../../../environments/environment';
 import { hbsTemplates } from '../../../environments/hbs-templates';
 import { MatExpansionPanel } from '@angular/material/expansion';
+import { MatSnackBar } from '@angular/material/snack-bar';
 
 
 @Component({
@@ -116,7 +117,8 @@ export class DbContentComponent implements OnInit, OnDestroy {
     private state: StateService,
     public router: Router,
     media: MediaMatcher,
-    changeDetectorRef: ChangeDetectorRef) {
+    private changeDetectorRef: ChangeDetectorRef,
+    @Optional() private snackBar?: MatSnackBar) {
     this.mobileQuery = media.matchMedia('(max-width: 600px)');
     this._mobileQueryListener = () => changeDetectorRef.detectChanges();
     this.mobileQuery.addEventListener('change', this._mobileQueryListener);
@@ -363,6 +365,29 @@ export class DbContentComponent implements OnInit, OnDestroy {
     });
   }
 
+  public get isCurrentDbOracle(): boolean {
+    return (this.currentEndpoint?.dbType || 'oracle').toLowerCase() !== 'postgres';
+  }
+
+  public openSchemaMigration(event?: Event): void {
+    if (event) {
+      event.stopPropagation();
+    }
+    if (!this.currentContext?.endpoint) return;
+    const queryParams: any = {
+      db: this.currentContext.endpoint,
+      mode: 'migration'
+    };
+    if (this.currentContext.owner) {
+      queryParams.schema = this.currentContext.owner;
+    }
+    if (this.associatedRepo) {
+      queryParams.projectId = this.associatedRepo;
+    }
+    this.state.setLastWorkbenchQueryParams(queryParams);
+    this.router.navigate(['/workbench'], { queryParams });
+  }
+
   public updateAssociatedRepo(): void {
     if (!this.currentContext?.endpoint) {
       this.associatedRepo = '';
@@ -413,7 +438,124 @@ export class DbContentComponent implements OnInit, OnDestroy {
         }
       });
 
+    if (this.state.refreshDatabase$) {
+      this.state.refreshDatabase$
+        .pipe(takeUntil(this.unsubscribe$))
+        .subscribe(() => {
+          this.refreshCurrentDatabaseView();
+        });
+    }
+
     this.checkAiEnabled();
+  }
+
+  /**
+   * Forces a fresh reload of database catalog metadata, object lists, and the currently displayed
+   * database/schema/object page (bypassing both browser and API server caches) without reloading
+   * the browser window or disturbing AI chat history / session context.
+   */
+  public refreshCurrentDatabaseView(): void {
+    const context = this.currentContext || this.state.getCurrentContext();
+    const filter = (context && context.filter) ? context.filter : '*';
+
+    if (typeof this.restService.clearDatabaseCache === 'function') {
+      this.restService.clearDatabaseCache();
+    }
+
+    if (typeof this.state.setRefreshingDatabase === 'function') {
+      this.state.setRefreshingDatabase(true);
+    }
+
+    let pending = 1; // Guard against synchronous observables completing before all requests are dispatched
+    let hadError = false;
+    const markDone = () => {
+      pending = Math.max(0, pending - 1);
+      if (pending === 0) {
+        if (typeof this.state.setRefreshingDatabase === 'function') {
+          this.state.setRefreshingDatabase(false);
+        }
+        if (this.snackBar) {
+          this.snackBar.open(
+            hadError ? 'Database refresh completed with errors' : 'Database view refreshed',
+            'Dismiss',
+            { duration: 2500 }
+          );
+        }
+        try {
+          this.changeDetectorRef.detectChanges();
+        } catch (_) {}
+      }
+    };
+
+    // 1. Refresh endpoints + schema/object-type counts (bypassing server-side cache via refresh=true)
+    pending++;
+    this.restService.getEndpoints$(filter, true)
+      .pipe(takeUntil(this.unsubscribe$), finalize(markDone))
+      .subscribe({
+        next: (endpoints) => {
+          if (endpoints.databases.length > 0) {
+            endpoints.setErrorMessage(null);
+          } else {
+            endpoints.setErrorMessage('No database objects match the current Object Filter');
+          }
+          this.state.saveEndpoints(endpoints);
+        },
+        error: (error) => {
+          hadError = true;
+          const endpoints = new EndpointListModel();
+          endpoints.setErrorMessage('Failed to connect to API server: ' + error.message);
+          this.state.saveEndpoints(endpoints);
+        }
+      });
+
+    if (context && context.endpoint) {
+      // 2. Refresh sidebar object list if an object type is selected
+      if (context.owner && context.objectType) {
+        pending++;
+        this.restService.getObjectList$(context.endpoint, context.owner, context.objectType, filter, '*', true)
+          .pipe(takeUntil(this.unsubscribe$), finalize(markDone))
+          .subscribe({
+            next: (result) => {
+              context.objectList = result;
+              this.state.setCurrentContext(context);
+            },
+            error: () => {
+              hadError = true;
+            }
+          });
+      }
+
+      // 3. Refresh the active main view (database summary, schema summary, or object details)
+      if (!context.owner && !context.objectName) {
+        pending++;
+        this.restService.getDatabaseProperties$(context.endpoint, true)
+          .pipe(takeUntil(this.unsubscribe$), finalize(markDone))
+          .subscribe({
+            next: (result) => { this.processObject(result); },
+            error: () => { hadError = true; }
+          });
+      } else if (context.owner && !context.objectName) {
+        pending++;
+        this.restService.getSchemaProperties$(context.endpoint, context.owner, filter, true)
+          .pipe(takeUntil(this.unsubscribe$), finalize(markDone))
+          .subscribe({
+            next: (result) => { this.processObject(result); },
+            error: () => { hadError = true; }
+          });
+      } else if (context.owner && context.objectType && context.objectName) {
+        this.setDdlLink(context.endpoint, context.owner, context.objectType, context.objectName);
+        pending++;
+        this.restService.getObjectDetails$(context.endpoint, context.owner, context.objectType, context.objectName, true)
+          .pipe(takeUntil(this.unsubscribe$), finalize(markDone))
+          .subscribe({
+            next: (result) => { this.processObject(result); },
+            error: () => { hadError = true; }
+          });
+        this.loadRelatedCodeFiles(context.endpoint, context.objectName);
+      }
+    }
+
+    markDone();
   }
 
   ngOnDestroy() {

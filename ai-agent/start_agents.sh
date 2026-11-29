@@ -50,6 +50,8 @@ python -m app_developer.main &
 python -m test_data_generator.main &
 python -m schema_comparison_agent.main &
 python -m readme_generator.main &
+python -m migration_agent.main &
+python -m review_agent.main &
 
 # Start Root Agent
 python -m root_agent.main &
@@ -66,6 +68,8 @@ echo "- App Developer Agent: http://localhost:10007"
 echo "- Test Data Generator Agent: http://localhost:10008"
 echo "- Schema Comparison Agent: http://localhost:10009"
 echo "- README Generator Agent: http://localhost:10010"
+echo "- Migration & Project Agent: http://localhost:10011"
+echo "- Design & Code Review Agent: http://localhost:10012"
 
 # Wait for all background processes
 wait

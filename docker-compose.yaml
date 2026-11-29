@@ -73,7 +73,7 @@ services:
       - vissql
       - visapi
     ports:
-      - "10000-10010:10000-10010"
+      - "10000-10012:10000-10012"
     volumes:
       - visulate-downloads:/app/downloads
       - ./repos:/app/repos

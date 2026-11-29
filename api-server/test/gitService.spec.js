@@ -477,5 +477,46 @@ describe('Git Service Authentication and Error Handling', function () {
         expect(err.message).to.include('metadata');
       }
     });
+
+    it('should checkout base branch, pull --rebase from remote, and create new branch in one step', async () => {
+      const remoteDir = path.join(baseDir, 'branch-base-remote');
+      fs.mkdirSync(remoteDir, { recursive: true });
+      await gitService.runGitCommand(remoteDir, ['init', '--bare', '-b', 'main']);
+
+      // Repo A pushes initial commit + a second commit on main (simulating a merged PR)
+      const repoA = 'branch-base-a';
+      const dirA = path.join(baseDir, repoA);
+      fs.mkdirSync(dirA, { recursive: true });
+      await gitService.runGitCommand(dirA, ['init', '-b', 'main']);
+      await gitService.runGitCommand(dirA, ['remote', 'add', 'origin', remoteDir]);
+      await gitService.saveFileContent(repoA, 'base.txt', 'v1\n');
+      await gitService.commitChanges(repoA, { commitMessage: 'v1', stageAll: true });
+      await gitService.pushChanges(repoA, { branchName: 'main', setUpstream: true });
+
+      // Clone into Repo B and create an older feature branch
+      const repoB = 'branch-base-b';
+      await gitService.runGitCommand(baseDir, ['clone', remoteDir, repoB]);
+      await gitService.switchBranch(repoB, 'feat/merged-pr', true);
+
+      // Repo A merges a new commit onto main and pushes
+      await gitService.saveFileContent(repoA, 'merged.txt', 'from-merged-pr\n');
+      await gitService.commitChanges(repoA, { commitMessage: 'merged PR', stageAll: true });
+      await gitService.pushChanges(repoA, { branchName: 'main' });
+
+      // Repo B is still on feat/merged-pr — create feat/next from main with pullRebase=true
+      const res = await gitService.switchBranch(repoB, 'feat/next', true, null, {
+        baseBranch: 'main',
+        pullRebase: true
+      });
+      expect(res.success).to.be.true;
+      expect(res.branch).to.equal('feat/next');
+      expect(res.baseBranch).to.equal('main');
+      expect(res.pulled).to.be.true;
+      expect(res.steps).to.deep.equal(['checkout main', 'pull --rebase origin main', 'checkout -b feat/next']);
+
+      const dirB = path.join(baseDir, repoB);
+      expect(await gitService.getCurrentBranch(dirB)).to.equal('feat/next');
+      expect(fs.existsSync(path.join(dirB, 'merged.txt'))).to.be.true;
+    });
   });
 });

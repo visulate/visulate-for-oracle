@@ -20,6 +20,35 @@ import { v4 as uuidv4 } from 'uuid';
 import { EndpointListModel } from '../models/endpoint.model';
 import { CurrentContextModel, ContextBehaviorSubjectModel } from '../models/current-context.model';
 
+export interface AiFileChange {
+  id: string;
+  repo: string;
+  path: string;
+  action: 'created' | 'modified' | 'deleted';
+  before: string;
+  after: string;
+  addedLines: number;
+  removedLines: number;
+  truncated?: boolean;
+  timestamp: number;
+}
+
+export interface BackgroundJobItem {
+  jobId: string;
+  sessionId: string;
+  promptPreview: string;
+  repo?: string;
+  branch?: string;
+  startedAt: number;
+  elapsedSeconds: number;
+  status: 'running' | 'completed' | 'failed' | 'cancelled';
+  currentStatus: string;
+  fullText: string;
+  error?: string | null;
+  insertedToChat?: boolean;
+  fileChanges?: AiFileChange[];
+}
+
 @Injectable({
   providedIn: 'root'
 })
@@ -58,6 +87,8 @@ export class StateService {
   private isDarkModeSubject = new BehaviorSubject<boolean>(localStorage.getItem('theme') === 'dark');
   private toggleAccordions = new Subject<boolean>();
   private aiPanelExpandedSubject = new BehaviorSubject<boolean>(false);
+  private refreshDatabaseSubject = new Subject<void>();
+  private isRefreshingDatabaseSubject = new BehaviorSubject<boolean>(false);
 
   endpoints$ = this.endpointList.asObservable();
   currentContext$ = this.subjectContext.asObservable();
@@ -68,6 +99,16 @@ export class StateService {
   toggleAccordions$ = this.toggleAccordions.asObservable();
   isDarkMode$ = this.isDarkModeSubject.asObservable();
   aiPanelExpanded$ = this.aiPanelExpandedSubject.asObservable();
+  refreshDatabase$ = this.refreshDatabaseSubject.asObservable();
+  isRefreshingDatabase$ = this.isRefreshingDatabaseSubject.asObservable();
+
+  public triggerDatabaseRefresh(): void {
+    this.refreshDatabaseSubject.next();
+  }
+
+  public setRefreshingDatabase(refreshing: boolean): void {
+    this.isRefreshingDatabaseSubject.next(refreshing);
+  }
 
   setDarkMode(isDark: boolean): void {
     this.isDarkModeSubject.next(isDark);
@@ -344,13 +385,61 @@ export class StateService {
     localStorage.setItem('objectHistory', JSON.stringify(history));
   }
 
-  private chatHistory = new BehaviorSubject<{ user: string, text: string, type?: string, attachments?: { name: string, content: string, size: number }[] }[]>([]);
+  private chatHistory = new BehaviorSubject<{ user: string, text: string, type?: string, attachments?: { name: string, content: string, size: number }[], fileChanges?: AiFileChange[] }[]>([]);
   chatHistory$ = this.chatHistory.asObservable();
+
+  private chatDraft: string = '';
+
+  getChatDraft(): string {
+    return this.chatDraft;
+  }
+
+  setChatDraft(draft: string): void {
+    this.chatDraft = draft || '';
+  }
 
   private uploadedFiles = new BehaviorSubject<{ name: string, content: string, size: number }[]>([]);
   uploadedFiles$ = this.uploadedFiles.asObservable();
 
   private sessionUploadedFiles = new Map<string, string>();
+  private latestAiFileChanges = new Map<string, AiFileChange>();
+  private aiFileChangedSubject = new Subject<AiFileChange>();
+  aiFileChanged$ = this.aiFileChangedSubject.asObservable();
+  private openAiDiffSubject = new Subject<AiFileChange>();
+  openAiDiff$ = this.openAiDiffSubject.asObservable();
+  private openFileRequestSubject = new Subject<{ repo: string; path: string }>();
+  openFileRequest$ = this.openFileRequestSubject.asObservable();
+
+  notifyAiFileChanged(change: AiFileChange): void {
+    if (!change || !change.path) return;
+    const key = `${change.repo || ''}::${change.path}`;
+    const prev = this.latestAiFileChanges.get(key);
+    const merged: AiFileChange = prev && prev.timestamp === change.timestamp
+      ? change
+      : change;
+    this.latestAiFileChanges.set(key, merged);
+    this.aiFileChangedSubject.next(merged);
+  }
+
+  getLatestAiFileChange(repo: string, path: string): AiFileChange | null {
+    return this.latestAiFileChanges.get(`${repo || ''}::${path}`) || null;
+  }
+
+  clearLatestAiFileChange(repo: string, path: string): void {
+    this.latestAiFileChanges.delete(`${repo || ''}::${path}`);
+  }
+
+  requestOpenAiDiff(change: AiFileChange): void {
+    if (change && change.path) {
+      this.openAiDiffSubject.next(change);
+    }
+  }
+
+  requestOpenFile(repo: string, path: string): void {
+    if (path) {
+      this.openFileRequestSubject.next({ repo: repo || '', path });
+    }
+  }
 
   getChatHistory() {
     return this.chatHistory.getValue();
@@ -389,7 +478,7 @@ export class StateService {
     this.uploadedFiles.next([]);
   }
 
-  addMessage(message: { user: string, text: string, type?: string, attachments?: { name: string, content: string, size: number }[] }) {
+  addMessage(message: { user: string, text: string, type?: string, attachments?: { name: string, content: string, size: number }[], fileChanges?: AiFileChange[] }) {
     const current = this.chatHistory.getValue();
     this.chatHistory.next([...current, message]);
   }
@@ -405,8 +494,67 @@ export class StateService {
     }
   }
 
+  appendFileChangeToLastMessage(change: AiFileChange) {
+    if (!change || !change.path) return;
+    const current = this.chatHistory.getValue();
+    if (current.length === 0) return;
+    const newHistory = [...current];
+    const lastIndex = newHistory.length - 1;
+    const last = newHistory[lastIndex];
+    const existingList = [...(last.fileChanges || [])];
+    const idx = existingList.findIndex(fc => fc.repo === change.repo && fc.path === change.path);
+    if (idx >= 0) {
+      existingList[idx] = {
+        ...existingList[idx],
+        after: change.after,
+        addedLines: change.addedLines,
+        removedLines: change.removedLines,
+        truncated: Boolean(existingList[idx].truncated || change.truncated),
+        timestamp: change.timestamp
+      };
+    } else {
+      existingList.push(change);
+    }
+    newHistory[lastIndex] = { ...last, fileChanges: existingList };
+    this.chatHistory.next(newHistory);
+  }
+
+  private backgroundJobsSubject = new BehaviorSubject<BackgroundJobItem[]>([]);
+  backgroundJobs$ = this.backgroundJobsSubject.asObservable();
+
+  getBackgroundJobs(): BackgroundJobItem[] {
+    return this.backgroundJobsSubject.getValue();
+  }
+
+  addBackgroundJob(job: BackgroundJobItem): void {
+    const current = this.backgroundJobsSubject.getValue();
+    const filtered = current.filter(j => j.jobId !== job.jobId);
+    this.backgroundJobsSubject.next([job, ...filtered]);
+  }
+
+  updateBackgroundJob(jobId: string, patch: Partial<BackgroundJobItem>): void {
+    const current = this.backgroundJobsSubject.getValue();
+    let changed = false;
+    const updated = current.map(j => {
+      if (j.jobId === jobId) {
+        changed = true;
+        return { ...j, ...patch };
+      }
+      return j;
+    });
+    if (changed) {
+      this.backgroundJobsSubject.next(updated);
+    }
+  }
+
+  removeBackgroundJob(jobId: string): void {
+    const current = this.backgroundJobsSubject.getValue();
+    this.backgroundJobsSubject.next(current.filter(j => j.jobId !== jobId));
+  }
+
   clearChatHistory() {
     this.chatHistory.next([]);
+    this.chatDraft = '';
     this.clearSessionId();
     this.clearUploadedFiles();
     this.sessionUploadedFiles.clear();
