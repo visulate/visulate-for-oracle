@@ -10,6 +10,7 @@ auto-committing changes.
 from __future__ import annotations
 
 import ast
+import asyncio
 import json
 import logging
 import os
@@ -66,18 +67,25 @@ def _safe_repo_target(real_repo: str, rel_path: str) -> Tuple[str, str]:
     canonical_repo = os.path.realpath(real_repo)
     clean_rel = str(rel_path or "").replace("\\", "/").lstrip("/")
     parts = [p for p in clean_rel.split("/") if p]
-    if not parts or ".." in parts or ".git" in parts:
+    if not parts or ".." in parts or "." in parts or ".git" in parts:
         raise ValueError(f"Invalid repository path: '{rel_path}'")
+    # Reject any symlink component along the path (blocks internal symlinks to .git or outside repo)
+    curr = canonical_repo
+    for part in parts:
+        curr = os.path.join(curr, part)
+        if os.path.islink(curr):
+            raise ValueError(f"Refusing to operate on symlink: '{rel_path}'")
     joined = os.path.join(canonical_repo, *parts)
     abs_target = os.path.abspath(joined)
     if os.path.commonpath([canonical_repo, abs_target]) != canonical_repo or abs_target == canonical_repo:
         raise ValueError(f"Path escapes repository root: '{rel_path}'")
-    if os.path.islink(abs_target):
-        raise ValueError(f"Refusing to operate on symlink: '{rel_path}'")
-    # Always resolve realpath (even if target doesn't exist yet) to block symlinked parent directories
+    # Always resolve realpath (even if target doesn't exist yet) to block symlinked parent directories or .git aliases
     real_target = os.path.realpath(abs_target)
     if os.path.commonpath([canonical_repo, real_target]) != canonical_repo or real_target == canonical_repo:
         raise ValueError(f"Resolved path escapes repository root: '{rel_path}'")
+    real_rel_parts = os.path.relpath(real_target, canonical_repo).split(os.sep)
+    if ".git" in real_rel_parts:
+        raise ValueError(f"Resolved path enters .git metadata: '{rel_path}'")
     return "/".join(parts), abs_target
 
 
@@ -295,16 +303,24 @@ async def search_repo_files(
         truncated = False
 
         for root, dirs, fnames in os.walk(base_dir):
-            dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+            dirs[:] = sorted(
+                d for d in dirs
+                if d not in SKIP_DIRS and not os.path.islink(os.path.join(root, d))
+            )
             for fn in sorted(fnames):
                 ext = os.path.splitext(fn)[1].lower()
                 if ext in BINARY_EXTENSIONS:
                     continue
                 full = os.path.join(root, fn)
+                if os.path.islink(full):
+                    continue
                 try:
-                    if os.path.getsize(full) > 512_000:
+                    real_full = os.path.realpath(full)
+                    if os.path.commonpath([real_repo, real_full]) != real_repo:
                         continue
-                    with open(full, "r", encoding="utf-8", errors="ignore") as fh:
+                    if os.path.getsize(real_full) > 512_000:
+                        continue
+                    with open(real_full, "r", encoding="utf-8", errors="ignore") as fh:
                         for lineno, line in enumerate(fh, start=1):
                             if pattern.search(line):
                                 rel = os.path.relpath(full, real_repo).replace("\\", "/")
@@ -764,7 +780,7 @@ async def edit_repo_file(
                 updated = updated.replace(target, replacement, 1)
                 applied += 1
 
-        change_event = write_text_tracked(full_path, updated, repo=repo_name, rel_path=clean_rel)
+        change_event = write_text_tracked(full_path, updated, repo=repo_name, rel_path=clean_rel, sanitize_escapes=False)
         validation_errors = validate_file_syntax(full_path, clean_rel)
 
         _report(
@@ -881,6 +897,48 @@ async def get_repo_diff(
         return json.dumps({"error": str(err)})
 
 
+_SAFE_VERIFY_ENV_KEYS = (
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "TZ",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "VIRTUAL_ENV",
+    "CONDA_PREFIX",
+    "NODE_PATH",
+    "NVM_DIR",
+    "GOPATH",
+    "GOROOT",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "JAVA_HOME",
+    "MAVEN_HOME",
+    "GRADLE_USER_HOME",
+    "CI",
+)
+
+
+def _has_disallowed_path_arg(tokens: List[str]) -> Optional[str]:
+    for tok in tokens:
+        # Check both plain positional arguments and --flag=value arguments
+        candidate = tok.split("=", 1)[1] if (tok.startswith("-") and "=" in tok) else ("" if tok.startswith("-") else tok)
+        if not candidate:
+            continue
+        norm = candidate.replace("\\", "/")
+        if norm.startswith("/") or norm.startswith("~"):
+            return f"Absolute or home-relative path argument '{tok}' is not allowed in verification commands."
+        if ".." in norm.split("/"):
+            return f"Parent-directory traversal argument '{tok}' is not allowed in verification commands."
+    return None
+
+
 def _validate_verification_argv(argv: List[str], real_repo: str) -> Tuple[bool, str, List[str]]:
     """
     Validates a parsed argv command list against a strict non-destructive test/build/lint allowlist.
@@ -890,7 +948,7 @@ def _validate_verification_argv(argv: List[str], real_repo: str) -> Tuple[bool, 
         return False, "Empty command.", []
 
     for tok in argv:
-        if tok in _SHELL_META_TOKENS or any(bad in tok for bad in ("`", "$(", "\n", "\r", ";", "&&", "||")):
+        if tok in _SHELL_META_TOKENS or any(bad in tok for bad in ("`", "$(", "${", "\n", "\r", ";", "&&", "||")):
             return False, f"Shell metacharacters are not permitted in verification commands (found '{tok}').", []
 
     exe_raw = argv[0]
@@ -910,6 +968,9 @@ def _validate_verification_argv(argv: List[str], real_repo: str) -> Tuple[bool, 
         base = exe_norm.lower()
 
     rest = argv[1:]
+    bad_path_msg = _has_disallowed_path_arg(rest)
+    if bad_path_msg:
+        return False, bad_path_msg, []
     norm_argv = [resolved_exe] + rest
 
     if base in _DIRECT_VERIFY_BINARIES:
@@ -982,7 +1043,15 @@ def _validate_verification_argv(argv: List[str], real_repo: str) -> Tuple[bool, 
         return False, "php verification commands only support syntax check (`php -l <file>`).", []
 
     if base == "make":
-        non_flag = [a for a in rest if not a.startswith("-") and "=" not in a]
+        for a in rest:
+            if "=" in a:
+                return False, f"make variable overrides are not permitted in verification commands (found '{a}').", []
+            if a.startswith("-") and (
+                a in ("-E", "--eval", "-f", "--file", "--makefile", "-C", "--directory")
+                or a.startswith(("-E", "--eval=", "-f", "--file=", "--makefile=", "-C", "--directory="))
+            ):
+                return False, f"Unsafe make flag '{a}' is not permitted in verification commands.", []
+        non_flag = [a for a in rest if not a.startswith("-")]
         if non_flag and all(_MAKE_TARGET_RE.match(t) for t in non_flag):
             return True, "", norm_argv
         return False, "make verification commands only support test/lint/build/check/verify targets.", []
@@ -1055,11 +1124,12 @@ async def run_repo_verification(
         timeout = max(5, min(int(timeout_seconds or 60), 180))
         _report(f"Running verification in {repo_name}{('/' + subdir) if subdir else ''}: {command}")
         started = time.time()
-        run_env = os.environ.copy()
+        run_env = {k: os.environ[k] for k in _SAFE_VERIFY_ENV_KEYS if k in os.environ}
         # Prevent stale .pyc timestamp/size collisions when an agent edits a .py file and re-runs tests within 1 second
         run_env["PYTHONDONTWRITEBYTECODE"] = "1"
         try:
-            res = subprocess.run(
+            res = await asyncio.to_thread(
+                subprocess.run,
                 norm_argv,
                 cwd=work_dir,
                 env=run_env,

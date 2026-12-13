@@ -6,12 +6,16 @@ if [ -z "${GOOGLE_APPLICATION_CREDENTIALS:-}" ]; then
 fi
 
 # Check if Vertex AI is enabled via environment variables.
-# Do not enable Vertex AI if GOOGLE_GENAI_USE_VERTEXAI is explicitly set to false.
+# Do not enable Vertex AI if GOOGLE_GENAI_USE_VERTEXAI is explicitly set to false/0/no.
 IS_VERTEX=false
-if [ "$GOOGLE_GENAI_USE_VERTEXAI" = "true" ] || [ "$GOOGLE_GENAI_USE_VERTEXAI" = "1" ] || [ "$VERTEX_AI" = "true" ]; then
+USE_VERTEX_LOWER=$(printf '%s' "${GOOGLE_GENAI_USE_VERTEXAI:-}" | tr '[:upper:]' '[:lower:]')
+VERTEX_ALIAS_LOWER=$(printf '%s' "${VERTEX_AI:-}" | tr '[:upper:]' '[:lower:]')
+if [ "$USE_VERTEX_LOWER" = "false" ] || [ "$USE_VERTEX_LOWER" = "0" ] || [ "$USE_VERTEX_LOWER" = "no" ]; then
+    IS_VERTEX=false
+elif [ "$USE_VERTEX_LOWER" = "true" ] || [ "$USE_VERTEX_LOWER" = "1" ] || [ "$USE_VERTEX_LOWER" = "yes" ] || [ "$VERTEX_ALIAS_LOWER" = "true" ] || [ "$VERTEX_ALIAS_LOWER" = "1" ] || [ "$VERTEX_ALIAS_LOWER" = "yes" ]; then
     IS_VERTEX=true
     export GOOGLE_GENAI_USE_VERTEXAI=true
-elif [ "$GOOGLE_GENAI_USE_VERTEXAI" != "false" ] && [ -n "$GOOGLE_CLOUD_PROJECT" ] && [ -z "$GOOGLE_API_KEY" ] && [ -z "$GOOGLE_AI_KEY" ]; then
+elif [ -n "$GOOGLE_CLOUD_PROJECT" ] && [ -z "$GOOGLE_API_KEY" ] && [ -z "$GOOGLE_AI_KEY" ] && [ -z "$GEMINI_API_KEY" ]; then
     IS_VERTEX=true
     export GOOGLE_GENAI_USE_VERTEXAI=true
 fi
@@ -21,7 +25,7 @@ if [ "$IS_VERTEX" = "true" ] && [ -z "${GOOGLE_CLOUD_LOCATION:-}" ]; then
 fi
 
 # Skip deployment if neither AI key nor Vertex AI configuration is provided
-if [ -z "$GOOGLE_API_KEY" ] && [ -z "$GOOGLE_AI_KEY" ] && [ "$IS_VERTEX" != "true" ]; then
+if [ -z "$GOOGLE_API_KEY" ] && [ -z "$GOOGLE_AI_KEY" ] && [ -z "$GEMINI_API_KEY" ] && [ "$IS_VERTEX" != "true" ]; then
     echo "No AI credentials found (neither API key nor Vertex AI configuration). Skipping AI agent deployment."
     exit 0
 fi
@@ -29,6 +33,8 @@ fi
 # If using AI Studio API key, ensure GOOGLE_API_KEY is populated
 if [ -z "$GOOGLE_API_KEY" ] && [ -n "$GOOGLE_AI_KEY" ]; then
     export GOOGLE_API_KEY="$GOOGLE_AI_KEY"
+elif [ -z "$GOOGLE_API_KEY" ] && [ -n "$GEMINI_API_KEY" ]; then
+    export GOOGLE_API_KEY="$GEMINI_API_KEY"
 fi
 
 cleanup_agents() {

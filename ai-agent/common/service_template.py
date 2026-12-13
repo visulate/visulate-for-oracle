@@ -212,14 +212,19 @@ def create_agent_app(agent_factory: Callable[[], LlmAgent], agent_name: str) -> 
         data = await request.json()
         message = data.get("message", "")
         context_data = data.get("context", {})
-        if isinstance(context_data, str) and context_data.strip():
+        context_was_str = isinstance(context_data, str)
+        if context_was_str and context_data.strip():
             try:
                 context_data = json.loads(context_data)
             except Exception as e:
                 logger.warning(f"Failed to parse context string: {e}")
         username = data.get("username")
-        if username and isinstance(context_data, dict) and not context_data.get("username"):
-            context_data["username"] = username
+        git_mode = (os.getenv("GIT_MODE") or "local").lower()
+        if isinstance(context_data, dict):
+            if username:
+                context_data["username"] = username
+            elif context_was_str and git_mode == "server":
+                context_data.pop("username", None)
         auth_token = context_data.get("authToken") if isinstance(context_data, dict) else None
         db_credentials = context_data.get("dbCredentials") if isinstance(context_data, dict) else None
         session_id = data.get("session_id", "default")
@@ -321,7 +326,7 @@ def create_agent_app(agent_factory: Callable[[], LlmAgent], agent_name: str) -> 
                             preamble += f"- Selected Repository: {project_id}\n"
                             try:
                                 from common.repo_tools import format_repo_context_preamble
-                                repo_ctx = format_repo_context_preamble(project_id, username=user_tenant)
+                                repo_ctx = await asyncio.to_thread(format_repo_context_preamble, project_id, username=user_tenant)
                                 if repo_ctx:
                                     preamble += f"\n{repo_ctx}\n"
                             except Exception as repo_ctx_err:

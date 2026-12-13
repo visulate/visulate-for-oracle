@@ -1,6 +1,7 @@
 import os
 import json
 import logging
+import uuid
 from datetime import datetime
 from typing import Tuple, List, Dict, Any, Optional
 
@@ -292,7 +293,7 @@ def update_visulate_readme(repo_path: str, notes: str = "") -> str:
 
     content = build_visulate_readme_content(target_dir, notes=notes)
     readme_path = os.path.join(target_dir, "README.md")
-    tmp_path = os.path.join(target_dir, f".README.md.{os.getpid()}.tmp")
+    tmp_path = os.path.join(target_dir, f".README.md.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     with open(tmp_path, "w", encoding="utf-8") as f:
         f.write(content)
     os.replace(tmp_path, readme_path)

@@ -40,7 +40,7 @@ RUN rm -rf node_modules
 FROM nginx:alpine
 
 # Upgrade Alpine OS packages (e.g. OpenSSL, libcurl) to address base-image CVEs
-RUN apk update && apk upgrade --no-cache
+RUN apk upgrade --no-cache
 
 # Copy the nginx configuration file
 # NOTE: The path '/visulate-client/dist/client/browser/assets/nginx.conf'

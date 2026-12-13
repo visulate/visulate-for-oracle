@@ -145,13 +145,63 @@ function getMemoryRepoDir(userContext = null) {
  * - In server mode (GIT_MODE=server), partitions workspaces under $GIT_REPOS_DIR/users/<username>/
  * - In local mode (default), uses $GIT_REPOS_DIR directly ($HOME/git)
  */
+function isValidServerPrincipal(principal) {
+  return typeof principal === 'string'
+    && /^[a-zA-Z0-9._-]+$/.test(principal)
+    && principal !== '.'
+    && principal !== '..';
+}
+
+function assertNoSymlinkComponents(realRepoDir, targetPath) {
+  const rel = path.relative(realRepoDir, targetPath);
+  if (!rel || rel === '.') return;
+  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new Error(`Invalid repository path: '${rel}' escapes repository root`);
+  }
+  let current = realRepoDir;
+  for (const part of rel.split(path.sep)) {
+    if (!part) continue;
+    current = path.join(current, part);
+    if (fs.existsSync(current)) {
+      if (fs.lstatSync(current).isSymbolicLink()) {
+        throw new Error(`Invalid repository path: refusing to traverse symbolic link '${part}'`);
+      }
+    } else {
+      break;
+    }
+  }
+}
+
+function validateBranchName(name, label = 'branch name') {
+  const s = String(name || '');
+  if (
+    !s
+    || !/^[0-9A-Za-z._\/-]+$/.test(s)
+    || s.startsWith('-')
+    || s.startsWith('/')
+    || s.endsWith('/')
+    || s.startsWith('.')
+    || s.endsWith('.')
+    || s.includes('..')
+    || s.includes('//')
+    || s.includes('/.')
+    || s.endsWith('.lock')
+    || s.includes('.lock/')
+  ) {
+    throw new Error(`Invalid ${label}: contains unsafe characters`);
+  }
+}
+
 function getBaseReposDir(userContext = null) {
   const root = process.env.GIT_REPOS_DIR || path.join(process.cwd(), 'repos');
   const mode = (process.env.GIT_MODE || 'local').toLowerCase();
 
   if (mode === 'server' && userContext && userContext.username) {
-    const safeUser = String(userContext.username).replace(/[^a-zA-Z0-9._-]/g, '_');
-    const userDir = path.join(root, 'users', safeUser);
+    const rawUser = String(userContext.username);
+    if (!isValidServerPrincipal(rawUser)) {
+      throw new Error('Invalid authenticated user identity');
+    }
+    const userDir = path.join(root, 'users', rawUser);
     if (!fs.existsSync(userDir)) {
       fs.mkdirSync(userDir, { recursive: true });
     }
@@ -855,21 +905,20 @@ async function getRepoBranches(identifier, userContext = null) {
 }
 
 async function switchBranch(identifier, branchName, createIfMissing = false, userContext = null, options = {}) {
-  if (!branchName || !/^[0-9A-Za-z._\/-]+$/.test(branchName) || branchName.startsWith('-')) {
-    throw new Error('Invalid branch name: contains unsafe characters');
-  }
+  validateBranchName(branchName, 'branch name');
   const {
     baseBranch = null,
     pullRebase = false,
-    remote = 'origin',
+    remote = null,
     authContext = {}
   } = options || {};
 
   const cleanBase = baseBranch ? String(baseBranch).trim() : '';
-  if (cleanBase && (!/^[0-9A-Za-z._\/-]+$/.test(cleanBase) || cleanBase.startsWith('-'))) {
-    throw new Error('Invalid base branch name: contains unsafe characters');
+  if (cleanBase) {
+    validateBranchName(cleanBase, 'base branch name');
   }
-  const targetRemote = String(remote || 'origin').trim();
+  const explicitRemote = remote !== null && remote !== undefined && String(remote).trim() !== '';
+  const targetRemote = explicitRemote ? String(remote).trim() : 'origin';
   if (targetRemote && (!/^[a-zA-Z0-9._-]+$/.test(targetRemote) || targetRemote.startsWith('-'))) {
     throw new Error('Invalid remote name');
   }
@@ -879,33 +928,45 @@ async function switchBranch(identifier, branchName, createIfMissing = false, use
     throw new Error(`Repository folder '${identifier}' does not exist or is not a git repository.`);
   }
 
-  // Enhanced new-branch workflow: optionally checkout baseBranch -> pull --rebase -> checkout -b branchName
-  if (createIfMissing && (cleanBase || pullRebase)) {
-    const lockPath = getRepoLockPath(repoDir, 'tx');
-    return withFileLock(lockPath, async () => {
+  const lockPath = getRepoLockPath(repoDir, 'tx');
+  return withFileLock(lockPath, async () => {
+    // Enhanced new-branch workflow: optionally checkout baseBranch -> pull --rebase -> checkout -b branchName
+    if (createIfMissing && (cleanBase || pullRebase)) {
       const startingBranch = await getCurrentBranch(repoDir);
       const effectiveBase = cleanBase || startingBranch;
 
       // Ensure working tree has no uncommitted tracked modifications before switching base / rebasing
       const dirtyCheck = await runGitCommand(repoDir, ['status', '--porcelain', '--untracked-files=no'], { logError: false });
       if (dirtyCheck.success && dirtyCheck.stdout.trim()) {
-        throw new Error(
+        const err = new Error(
           `You have uncommitted changes on '${startingBranch}'. Commit or discard them before updating '${effectiveBase}' and creating '${branchName}'.`
         );
+        err.code = 'ECONFLICT';
+        throw err;
       }
 
       // Fail early if target branch already exists
       const existsCheck = await runGitCommand(repoDir, ['show-ref', '--verify', '--quiet', `refs/heads/${branchName}`], { logError: false });
       if (existsCheck.success) {
-        throw new Error(`Branch '${branchName}' already exists.`);
+        const err = new Error(`Branch '${branchName}' already exists.`);
+        err.code = 'EEXIST';
+        throw err;
       }
 
       const steps = [];
+      let switchedToBase = false;
+      const restoreStartingBranch = async () => {
+        if (switchedToBase && startingBranch && startingBranch !== effectiveBase) {
+          await runGitCommand(repoDir, ['checkout', startingBranch], { logError: false });
+        }
+      };
+
       if (effectiveBase && effectiveBase !== startingBranch) {
         const baseRes = await runGitCommand(repoDir, ['checkout', effectiveBase]);
         if (!baseRes.success) {
           throw new Error(baseRes.stderr || baseRes.error || `Failed to checkout base branch '${effectiveBase}'`);
         }
+        switchedToBase = true;
         steps.push(`checkout ${effectiveBase}`);
       }
 
@@ -913,7 +974,16 @@ async function switchBranch(identifier, branchName, createIfMissing = false, use
       if (pullRebase) {
         const remoteCheck = await runGitCommand(repoDir, ['remote'], { logError: false });
         const remotes = remoteCheck.success ? remoteCheck.stdout.split(/\s+/).filter(Boolean) : [];
-        const chosenRemote = remotes.includes(targetRemote) ? targetRemote : remotes[0];
+        let chosenRemote = null;
+        if (remotes.includes(targetRemote)) {
+          chosenRemote = targetRemote;
+        } else if (explicitRemote) {
+          await restoreStartingBranch();
+          throw new Error(`Remote '${targetRemote}' does not exist in repository '${identifier}'.`);
+        } else if (remotes.length > 0) {
+          chosenRemote = remotes[0];
+        }
+
         if (chosenRemote) {
           const pullArgs = [];
           const authHeader = formatGitAuthHeader(authContext);
@@ -928,6 +998,7 @@ async function switchBranch(identifier, branchName, createIfMissing = false, use
             if (fs.existsSync(rebaseMergeDir) || fs.existsSync(rebaseApplyDir)) {
               await runGitCommand(repoDir, ['rebase', '--abort'], { logError: false });
             }
+            await restoreStartingBranch();
             throw new Error(
               pullRes.stderr || pullRes.error || `Failed to pull --rebase '${effectiveBase}' from '${chosenRemote}'`
             );
@@ -939,6 +1010,7 @@ async function switchBranch(identifier, branchName, createIfMissing = false, use
 
       const createRes = await runGitCommand(repoDir, ['checkout', '-b', branchName]);
       if (!createRes.success) {
+        await restoreStartingBranch();
         throw new Error(createRes.stderr || createRes.error || `Failed to create branch '${branchName}'`);
       }
       steps.push(`checkout -b ${branchName}`);
@@ -950,23 +1022,23 @@ async function switchBranch(identifier, branchName, createIfMissing = false, use
         pulled,
         steps
       };
-    });
-  }
-
-  if (createIfMissing) {
-    const result = await createAndCheckoutBranch(identifier, branchName, userContext);
-    if (!result.success) {
-      throw new Error(result.stderr || result.error || `Failed to create branch ${branchName}`);
     }
+
+    if (createIfMissing) {
+      const result = await createAndCheckoutBranch(identifier, branchName, userContext);
+      if (!result.success) {
+        throw new Error(result.stderr || result.error || `Failed to create branch ${branchName}`);
+      }
+      return { success: true, branch: branchName };
+    }
+
+    const res = await runGitCommand(repoDir, ['checkout', branchName]);
+    if (!res.success) {
+      throw new Error(res.stderr || res.error || `Failed to checkout branch ${branchName}`);
+    }
+
     return { success: true, branch: branchName };
-  }
-
-  const res = await runGitCommand(repoDir, ['checkout', branchName]);
-  if (!res.success) {
-    throw new Error(res.stderr || res.error || `Failed to checkout branch ${branchName}`);
-  }
-
-  return { success: true, branch: branchName };
+  });
 }
 
 async function getDiff(identifier, filePath = '', userContext = null) {
@@ -1834,5 +1906,8 @@ module.exports = {
   formatGitAuthHeader,
   runGitCommand,
   withFileLock,
-  getRepoLockPath
+  getRepoLockPath,
+  isValidServerPrincipal,
+  assertNoSymlinkComponents,
+  validateBranchName
 };

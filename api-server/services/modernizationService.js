@@ -53,6 +53,9 @@ function getEndpointRecord(db) {
 }
 
 function resolveProjectRoot(repoDir, slug, createIfMissing = false) {
+  if (!repoDir || !fs.existsSync(repoDir)) {
+    throw new Error('Repository does not exist');
+  }
   const safeSlug = sanitizeSlug(slug);
   const realRepo = fs.realpathSync(repoDir);
   const primary = path.resolve(realRepo, ...PROJECTS_ROOT_SEGMENTS, safeSlug);
@@ -65,6 +68,13 @@ function resolveProjectRoot(repoDir, slug, createIfMissing = false) {
 
   if (!target.startsWith(realRepo + path.sep)) {
     throw new Error('Invalid project directory path.');
+  }
+  gitService.assertNoSymlinkComponents(realRepo, target);
+  if (fs.existsSync(target)) {
+    const realTarget = fs.realpathSync(target);
+    if (!realTarget.startsWith(realRepo + path.sep)) {
+      throw new Error('Invalid project directory path: resolves outside repository root.');
+    }
   }
   return { safeSlug, projectDir: target, relRoot: path.relative(realRepo, target).replace(/\\/g, '/') };
 }
@@ -100,6 +110,9 @@ function assertSafeRepoFile(repoDir, targetPath) {
   if (!targetPath || typeof targetPath !== 'string') {
     throw new Error('Invalid repository file path');
   }
+  if (!repoDir || !fs.existsSync(repoDir)) {
+    throw new Error('Repository does not exist');
+  }
   const realRepo = fs.realpathSync(repoDir);
   const normRepo = path.resolve(repoDir);
   let candidate;
@@ -125,9 +138,19 @@ function assertSafeRepoFile(repoDir, targetPath) {
     if (lstat.isSymbolicLink()) {
       throw new Error(`Invalid repository file path: refusing to modify symlink '${rel}'`);
     }
+  }
+
+  // Reject any symlink component along the path from repo root to target (blocks internal symlinks to .git or outside repo)
+  gitService.assertNoSymlinkComponents(realRepo, candidate);
+
+  if (fs.existsSync(candidate)) {
     const realTarget = fs.realpathSync(candidate);
     if (!realTarget.startsWith(realRepo + path.sep)) {
       throw new Error(`Invalid repository file path: '${rel}' resolves outside repository root`);
+    }
+    const realRelParts = path.relative(realRepo, realTarget).split(path.sep);
+    if (realRelParts.includes('.git')) {
+      throw new Error(`Invalid repository file path: '${rel}' resolves inside .git`);
     }
   } else {
     let parent = path.dirname(candidate);
@@ -141,6 +164,10 @@ function assertSafeRepoFile(repoDir, targetPath) {
       if (realParent !== realRepo && !realParent.startsWith(realRepo + path.sep)) {
         throw new Error(`Invalid repository file path: parent of '${rel}' resolves outside repository root`);
       }
+      const realParentParts = realParent === realRepo ? [] : path.relative(realRepo, realParent).split(path.sep);
+      if (realParentParts.includes('.git')) {
+        throw new Error(`Invalid repository file path: parent of '${rel}' resolves inside .git`);
+      }
     }
   }
   return candidate;
@@ -151,37 +178,39 @@ function syncMarkdownFrontmatterStatus(repoDir, filePath, newStatus) {
   const safePath = assertSafeRepoFile(repoDir, filePath);
   if (!fs.existsSync(safePath)) return;
   const content = fs.readFileSync(safePath, 'utf8');
-  if (content.startsWith('---\n')) {
-    const endIdx = content.indexOf('\n---\n', 4);
-    if (endIdx !== -1) {
-      const fm = content.slice(4, endIdx);
-      const updatedFm = /^status\s*:/m.test(fm)
-        ? fm.replace(/^status\s*:.*$/m, `status: ${newStatus}`)
-        : `${fm}\nstatus: ${newStatus}`;
-      writeFileAtomic(safePath, `---\n${updatedFm}\n---\n${content.slice(endIdx + 5)}`);
-      return;
-    }
+  const eol = content.includes('\r\n') ? '\r\n' : '\n';
+  const match = content.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n/);
+  if (match) {
+    const fm = match[1];
+    const updatedFm = /^status\s*:/m.test(fm)
+      ? fm.replace(/^status\s*:.*$/m, `status: ${newStatus}`)
+      : `${fm}${eol}status: ${newStatus}`;
+    writeFileAtomic(safePath, `---${eol}${updatedFm}${eol}---${eol}${content.slice(match[0].length)}`);
+    return;
   }
-  writeFileAtomic(safePath, `---\nstatus: ${newStatus}\n---\n\n${content}`);
+  writeFileAtomic(safePath, `---${eol}status: ${newStatus}${eol}---${eol}${eol}${content}`);
 }
 
 function walkProjectFiles(repoDir, projectDir) {
   const allFiles = [];
   if (!fs.existsSync(projectDir)) return allFiles;
+  const realRepo = fs.realpathSync(repoDir);
+  gitService.assertNoSymlinkComponents(realRepo, projectDir);
 
   function walk(dir) {
     const entries = fs.readdirSync(dir, { withFileTypes: true });
     entries.sort((a, b) => a.name.localeCompare(b.name));
     for (const ent of entries) {
-      if (ent.name === '.git') continue;
+      if (ent.name === '.git' || ent.isSymbolicLink()) continue;
       const abs = path.join(dir, ent.name);
       if (ent.isDirectory()) {
         walk(abs);
       } else if (ent.isFile()) {
-        const st = fs.statSync(abs);
+        const st = fs.lstatSync(abs);
+        if (st.isSymbolicLink()) continue;
         allFiles.push({
           name: ent.name,
-          relPath: path.relative(repoDir, abs).replace(/\\/g, '/'),
+          relPath: path.relative(realRepo, abs).replace(/\\/g, '/'),
           projectRelPath: path.relative(projectDir, abs).replace(/\\/g, '/'),
           size: st.size,
           mtime: st.mtime.toISOString()
@@ -457,14 +486,29 @@ async function listPrograms(userContext = null) {
     }
 
     const branch = await getCurrentBranchSafe(repoName, userContext);
+    const realRepo = fs.realpathSync(repoDir);
     for (const segments of [PROJECTS_ROOT_SEGMENTS, LEGACY_PROJECTS_ROOT_SEGMENTS]) {
-      const rootDir = path.join(repoDir, ...segments);
-      if (!fs.existsSync(rootDir) || !fs.statSync(rootDir).isDirectory()) continue;
+      const rootDir = path.join(realRepo, ...segments);
+      if (!fs.existsSync(rootDir)) continue;
+      try {
+        gitService.assertNoSymlinkComponents(realRepo, rootDir);
+      } catch (_) {
+        continue;
+      }
+      if (!fs.lstatSync(rootDir).isDirectory()) continue;
       for (const entry of fs.readdirSync(rootDir, { withFileTypes: true })) {
-        if (!entry.isDirectory()) continue;
+        if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
         const projDir = path.join(rootDir, entry.name);
-        const manifest = readJsonSafe(path.join(projDir, 'program.json'));
+        const manifestFile = path.join(projDir, 'program.json');
+        if (!fs.existsSync(manifestFile)) continue;
+        try {
+          assertSafeRepoFile(realRepo, manifestFile);
+        } catch (_) {
+          continue;
+        }
+        const manifest = readJsonSafe(manifestFile);
         if (!manifest) continue;
+        const expectedBranch = manifest.programBranch || '';
         programs.push({
           programRepo: repoName,
           slug: manifest.slug || entry.name,
@@ -476,9 +520,9 @@ async function listPrograms(userContext = null) {
           sourceDialect: manifest.sourceDialect || 'oracle',
           targetDialect: manifest.targetDialect || 'postgres',
           sourceRepos: manifest.sourceRepos || [],
-          programBranch: manifest.programBranch || '',
+          programBranch: expectedBranch,
           checkedOutBranch: branch,
-          branchMismatch: false,
+          branchMismatch: Boolean(expectedBranch && branch && expectedBranch !== branch),
           phase: manifest.phase || 'requirements',
           gates: manifest.gates || {},
           workPackageCount: Array.isArray(manifest.workPackages) ? manifest.workPackages.length : 0,
@@ -530,81 +574,91 @@ async function createProgram(payload, userContext = null) {
     activeBranch = desiredBranch;
   }
 
-  const { projectDir, relRoot } = resolveProjectRoot(repoDir, slug, true);
-  const manifestPath = path.join(projectDir, 'program.json');
-  if (fs.existsSync(manifestPath)) {
-    const err = new Error(`Project '${slug}' already exists in '${programRepo}'`);
-    err.code = 'EEXIST';
-    throw err;
-  }
+  const lockPath = gitService.getRepoLockPath(repoDir, `program-${slug}`);
+  await gitService.withFileLock(lockPath, async () => {
+    const { projectDir, relRoot } = resolveProjectRoot(repoDir, slug, true);
+    const manifestPath = assertSafeRepoFile(repoDir, path.join(projectDir, 'program.json'));
+    if (fs.existsSync(manifestPath)) {
+      const err = new Error(`Project '${slug}' already exists in '${programRepo}'`);
+      err.code = 'EEXIST';
+      throw err;
+    }
 
-  fs.mkdirSync(path.join(projectDir, '02-designs'), { recursive: true });
-  fs.mkdirSync(path.join(projectDir, '03-artifacts'), { recursive: true });
+    const designsDir = assertSafeRepoFile(repoDir, path.join(projectDir, '02-designs'));
+    const artifactsDir = assertSafeRepoFile(repoDir, path.join(projectDir, '03-artifacts'));
+    fs.mkdirSync(designsDir, { recursive: true });
+    fs.mkdirSync(artifactsDir, { recursive: true });
 
-  const now = new Date().toISOString();
-  const normalizedSchemas = (Array.isArray(sourceSchemas) ? sourceSchemas : String(sourceSchemas || '').split(','))
-    .map(s => String(s || '').trim().toUpperCase())
-    .filter(Boolean);
-  const normalizedRepos = (Array.isArray(sourceRepos) ? sourceRepos : [])
-    .map(r => String(r || '').trim())
-    .filter(Boolean);
+    const now = new Date().toISOString();
+    const normalizedSchemas = (Array.isArray(sourceSchemas) ? sourceSchemas : String(sourceSchemas || '').split(','))
+      .map(s => String(s || '').trim().toUpperCase())
+      .filter(Boolean);
+    const normalizedRepos = (Array.isArray(sourceRepos) ? sourceRepos : [])
+      .map(r => String(r || '').trim())
+      .filter(Boolean);
 
-  const sowRelPath = `${relRoot}/01-requirements-sow.md`;
-  const installGuideRelPath = `${relRoot}/04-install-guide.md`;
-  const manifest = {
-    version: 1,
-    slug,
-    title: String(title).trim(),
-    projectType: cleanType,
-    sourceDb: String(sourceDb || '').trim(),
-    sourceSchemas: normalizedSchemas,
-    targetDb: String(targetDb || '').trim(),
-    sourceDialect: String(sourceDialect || 'oracle').trim().toLowerCase(),
-    targetDialect: String(targetDialect || (cleanType === 'cloud-lift-shift' ? 'oracle' : 'postgres')).trim().toLowerCase(),
-    sourceRepos: normalizedRepos,
-    programRepo,
-    programBranch: desiredBranch,
-    targetStack: String(targetStack || '').trim(),
-    downtimeNotes: String(downtimeNotes || '').trim(),
-    phase: 'requirements',
-    installGuidePath: installGuideRelPath,
-    discovery: {
-      readmeStatus: 'not_started',
-      commentStatus: 'not_started',
-      commentResumeOffset: 0
-    },
-    gates: {
-      requirements: {
-        status: 'draft',
-        docPath: sowRelPath,
-        approvedAt: null,
-        approvedBy: null
+    const sowRelPath = `${relRoot}/01-requirements-sow.md`;
+    const installGuideRelPath = `${relRoot}/04-install-guide.md`;
+    const manifest = {
+      version: 1,
+      slug,
+      title: String(title).trim(),
+      projectType: cleanType,
+      sourceDb: String(sourceDb || '').trim(),
+      sourceSchemas: normalizedSchemas,
+      targetDb: String(targetDb || '').trim(),
+      sourceDialect: String(sourceDialect || 'oracle').trim().toLowerCase(),
+      targetDialect: String(targetDialect || (cleanType === 'cloud-lift-shift' ? 'oracle' : 'postgres')).trim().toLowerCase(),
+      sourceRepos: normalizedRepos,
+      programRepo,
+      programBranch: desiredBranch,
+      targetStack: String(targetStack || '').trim(),
+      downtimeNotes: String(downtimeNotes || '').trim(),
+      phase: 'requirements',
+      installGuidePath: installGuideRelPath,
+      discovery: {
+        readmeStatus: 'not_started',
+        commentStatus: 'not_started',
+        commentResumeOffset: 0
       },
-      design: {
-        status: 'locked',
-        planPath: `${relRoot}/02-designs/implementation-plan.md`,
-        dataMigrationPlanPath: `${relRoot}/02-designs/data-migration-plan.md`,
-        docs: [],
-        approvedAt: null,
-        approvedBy: null
-      }
-    },
-    workPackages: [],
-    createdAt: now,
-    updatedAt: now
-  };
+      gates: {
+        requirements: {
+          status: 'draft',
+          docPath: sowRelPath,
+          approvedAt: null,
+          approvedBy: null
+        },
+        design: {
+          status: 'locked',
+          planPath: `${relRoot}/02-designs/implementation-plan.md`,
+          dataMigrationPlanPath: `${relRoot}/02-designs/data-migration-plan.md`,
+          docs: [],
+          approvedAt: null,
+          approvedBy: null
+        }
+      },
+      workPackages: [],
+      createdAt: now,
+      updatedAt: now
+    };
 
-  writeFileAtomic(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
-  writeFileAtomic(path.join(projectDir, '01-requirements-sow.md'), buildStarterSowMarkdown(manifest));
-  writeFileAtomic(path.join(projectDir, '04-install-guide.md'), buildStarterInstallGuideMarkdown(manifest));
+    const sowPath = assertSafeRepoFile(repoDir, path.join(projectDir, '01-requirements-sow.md'));
+    const installGuidePath = assertSafeRepoFile(repoDir, path.join(projectDir, '04-install-guide.md'));
+    writeFileAtomic(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
+    writeFileAtomic(sowPath, buildStarterSowMarkdown(manifest));
+    writeFileAtomic(installGuidePath, buildStarterInstallGuideMarkdown(manifest));
+  });
 
   return getProgram(programRepo, slug, userContext);
 }
 
 async function getProgram(repoName, slug, userContext = null) {
   const repoDir = gitService.getProjectRepoDir(repoName, userContext);
+  if (!repoDir || !fs.existsSync(repoDir)) {
+    throw new Error(`Repository '${repoName}' does not exist`);
+  }
   const { safeSlug, projectDir, relRoot } = resolveProjectRoot(repoDir, slug, false);
-  const manifestPath = path.join(projectDir, 'program.json');
+  const manifestPath = assertSafeRepoFile(repoDir, path.join(projectDir, 'program.json'));
   const manifest = readJsonSafe(manifestPath);
   if (!manifest) {
     throw new Error(`Project '${safeSlug}' not found in '${repoName}'`);
@@ -614,13 +668,14 @@ async function getProgram(repoName, slug, userContext = null) {
   const files = walkProjectFiles(repoDir, projectDir);
   const artifacts = files.filter(f => f.projectRelPath.startsWith('03-artifacts/'));
   const designFiles = files.filter(f => f.projectRelPath.startsWith('02-designs/') && f.name.endsWith('.md'));
+  const expectedBranch = manifest.programBranch || '';
 
   return {
     programRepo: repoName,
     slug: safeSlug,
     relRoot,
     checkedOutBranch: branch,
-    branchMismatch: false,
+    branchMismatch: Boolean(expectedBranch && branch && expectedBranch !== branch),
     manifest,
     files,
     artifacts,
@@ -630,8 +685,11 @@ async function getProgram(repoName, slug, userContext = null) {
 
 async function updateProgram(repoName, slug, patch, userContext = null) {
   const repoDir = gitService.getProjectRepoDir(repoName, userContext);
+  if (!repoDir || !fs.existsSync(repoDir)) {
+    throw new Error(`Repository '${repoName}' does not exist`);
+  }
   const { safeSlug, projectDir } = resolveProjectRoot(repoDir, slug, false);
-  const manifestPath = path.join(projectDir, 'program.json');
+  const manifestPath = assertSafeRepoFile(repoDir, path.join(projectDir, 'program.json'));
   const lockPath = gitService.getRepoLockPath(repoDir, `program-${safeSlug}`);
 
   await gitService.withFileLock(lockPath, async () => {
@@ -680,7 +738,10 @@ async function updateProgram(repoName, slug, patch, userContext = null) {
       manifest.gates.design = manifest.gates.design || { status: 'locked', docs: [] };
 
       const now = new Date().toISOString();
-      const actor = approvedBy || userContext?.username || 'user';
+      const gitMode = (process.env.GIT_MODE || 'local').toLowerCase();
+      const actor = gitMode === 'server'
+        ? (userContext?.username || 'user')
+        : (approvedBy || userContext?.username || 'user');
 
       if (gate === 'requirements') {
         const reqDocTarget = manifest.gates.requirements.docPath || path.join(projectDir, '01-requirements-sow.md');
@@ -732,12 +793,27 @@ async function updateProgram(repoName, slug, patch, userContext = null) {
 
 async function deleteProgram(repoName, slug, userContext = null) {
   const repoDir = gitService.getProjectRepoDir(repoName, userContext);
-  const { safeSlug, projectDir } = resolveProjectRoot(repoDir, slug, false);
-  if (!fs.existsSync(projectDir)) {
-    throw new Error(`Project '${safeSlug}' not found in '${repoName}'`);
+  if (!repoDir || !fs.existsSync(repoDir)) {
+    throw new Error(`Repository '${repoName}' does not exist`);
   }
-  fs.rmSync(projectDir, { recursive: true, force: true });
-  return { deleted: true, programRepo: repoName, slug: safeSlug };
+  const { safeSlug, projectDir } = resolveProjectRoot(repoDir, slug, false);
+  const lockPath = gitService.getRepoLockPath(repoDir, `program-${safeSlug}`);
+  return gitService.withFileLock(lockPath, async () => {
+    if (!fs.existsSync(projectDir)) {
+      throw new Error(`Project '${safeSlug}' not found in '${repoName}'`);
+    }
+    const realRepo = fs.realpathSync(repoDir);
+    gitService.assertNoSymlinkComponents(realRepo, projectDir);
+    if (fs.lstatSync(projectDir).isSymbolicLink()) {
+      throw new Error('Invalid project directory path: refusing to delete symbolic link');
+    }
+    const realProjectDir = fs.realpathSync(projectDir);
+    if (!realProjectDir.startsWith(realRepo + path.sep)) {
+      throw new Error('Invalid project directory path: resolves outside repository root');
+    }
+    fs.rmSync(realProjectDir, { recursive: true, force: true });
+    return { deleted: true, programRepo: repoName, slug: safeSlug };
+  });
 }
 
 async function checkoutProjectBranch(repoName, slug, userContext = null) {
@@ -775,45 +851,62 @@ async function checkoutWorkPackageBranch(repoName, slug, wpId, userContext = nul
 // Database Schema & Table Metadata Collectors for Deterministic Python Engine
 // ---------------------------------------------------------------------------
 
+const MAX_TOTAL_SOURCE_BYTES = 20 * 1024 * 1024;
+
+async function runOptionalQuery(label, promise, fallback, warnings) {
+  try {
+    return await promise;
+  } catch (err) {
+    warnings.push(`${label}: ${err?.message || String(err)}`);
+    return fallback;
+  }
+}
+
 async function collectSchemaMigrationMetadata(db, owner) {
   const ep = getEndpointRecord(db);
   const poolAlias = ep.poolAlias;
   const upperOwner = String(owner || '').trim().toUpperCase();
+  const warnings = [];
 
   if (ep.dbType !== 'oracle') {
-    // PostgreSQL / generic lightweight metadata fallback
+    // PostgreSQL / generic lightweight metadata fallback (let core queries propagate errors)
     const lowerOwner = String(owner || '').trim().toLowerCase();
-    const tables = await dbService.simpleExecute(
-      poolAlias,
-      `SELECT table_name AS "OBJECT_NAME", table_type AS "OBJECT_TYPE"
-       FROM information_schema.tables WHERE table_schema = $1 ORDER BY table_name`,
-      [lowerOwner]
-    ).catch(() => []);
-    const columns = await dbService.simpleExecute(
-      poolAlias,
-      `SELECT table_name AS "TABLE_NAME", column_name AS "COLUMN_NAME", data_type AS "DATA_TYPE",
-              character_maximum_length AS "DATA_LENGTH", numeric_precision AS "DATA_PRECISION",
-              numeric_scale AS "DATA_SCALE", is_nullable AS "NULLABLE", column_default AS "DATA_DEFAULT"
-       FROM information_schema.columns WHERE table_schema = $1 ORDER BY table_name, ordinal_position`,
-      [lowerOwner]
-    ).catch(() => []);
+    const [tables, columns] = await Promise.all([
+      dbService.simpleExecute(
+        poolAlias,
+        `SELECT table_name AS "OBJECT_NAME", table_type AS "OBJECT_TYPE"
+         FROM information_schema.tables WHERE table_schema = $1 ORDER BY table_name`,
+        [lowerOwner]
+      ),
+      dbService.simpleExecute(
+        poolAlias,
+        `SELECT table_name AS "TABLE_NAME", column_name AS "COLUMN_NAME", data_type AS "DATA_TYPE",
+                character_maximum_length AS "DATA_LENGTH", numeric_precision AS "DATA_PRECISION",
+                numeric_scale AS "DATA_SCALE", is_nullable AS "NULLABLE", column_default AS "DATA_DEFAULT"
+         FROM information_schema.columns WHERE table_schema = $1 ORDER BY table_name, ordinal_position`,
+        [lowerOwner]
+      )
+    ]);
     return {
       db,
       owner,
       dbType: ep.dbType,
-      objects: tables,
-      columns,
+      objects: tables || [],
+      columns: columns || [],
       invalid_objects: [],
       db_links: [],
       table_volumes: [],
       sources: [],
-      missing_comments_count: 0
+      missing_comments_count: 0,
+      warnings
     };
   }
 
   const ownerBind = { owner: { dir: oracledb.BIND_IN, type: oracledb.STRING, val: upperOwner } };
 
-  const [objects, columns, invalidObjects, dbLinks, tableRows, segmentSizes, sourceRows, viewRows, missingComments] = await Promise.all([
+  // Batch queries (<= 3 concurrent) to stay within default Oracle poolMax: 4.
+  // Core queries propagate DB/auth errors instead of silently returning empty schemas.
+  const [objects, columns] = await Promise.all([
     dbService.simpleExecute(
       poolAlias,
       `SELECT object_name AS "OBJECT_NAME", object_type AS "OBJECT_TYPE", status AS "STATUS"
@@ -823,8 +916,7 @@ async function collectSchemaMigrationMetadata(db, owner) {
          AND object_type NOT IN ('TABLE PARTITION', 'INDEX PARTITION', 'LOB', 'LOB PARTITION')
        ORDER BY object_type, object_name`,
       ownerBind
-    ).catch(() => []),
-
+    ),
     dbService.simpleExecute(
       poolAlias,
       `SELECT table_name AS "TABLE_NAME", column_name AS "COLUMN_NAME", data_type AS "DATA_TYPE",
@@ -834,70 +926,106 @@ async function collectSchemaMigrationMetadata(db, owner) {
        WHERE owner = :owner
        ORDER BY table_name, column_id`,
       ownerBind
-    ).catch(() => []),
+    )
+  ]);
 
-    dbService.simpleExecute(
-      poolAlias,
-      `SELECT object_type AS "OBJECT_TYPE", object_name AS "OBJECT_NAME"
-       FROM dba_objects
-       WHERE owner = :owner AND status != 'VALID'
-       ORDER BY object_type, object_name`,
-      ownerBind
-    ).catch(() => []),
+  const [invalidObjects, dbLinks, tableRows] = await Promise.all([
+    runOptionalQuery(
+      'dba_objects(invalid)',
+      dbService.simpleExecute(
+        poolAlias,
+        `SELECT object_type AS "OBJECT_TYPE", object_name AS "OBJECT_NAME"
+         FROM dba_objects
+         WHERE owner = :owner AND status != 'VALID'
+         ORDER BY object_type, object_name`,
+        ownerBind
+      ),
+      [],
+      warnings
+    ),
+    runOptionalQuery(
+      'dba_db_links',
+      dbService.simpleExecute(
+        poolAlias,
+        `SELECT db_link AS "DB_LINK", host AS "HOST"
+         FROM dba_db_links
+         WHERE owner IN (:owner, 'PUBLIC')`,
+        ownerBind
+      ),
+      [],
+      warnings
+    ),
+    runOptionalQuery(
+      'dba_tables',
+      dbService.simpleExecute(
+        poolAlias,
+        `SELECT table_name AS "TABLE_NAME", NVL(num_rows, 0) AS "NUM_ROWS"
+         FROM dba_tables
+         WHERE owner = :owner
+         ORDER BY NVL(num_rows, 0) DESC`,
+        ownerBind
+      ),
+      [],
+      warnings
+    )
+  ]);
 
-    dbService.simpleExecute(
-      poolAlias,
-      `SELECT db_link AS "DB_LINK", host AS "HOST"
-       FROM dba_db_links
-       WHERE owner IN (:owner, 'PUBLIC')`,
-      ownerBind
-    ).catch(() => []),
+  const [segmentSizes, sourceRows, viewRows] = await Promise.all([
+    runOptionalQuery(
+      'dba_segments',
+      dbService.simpleExecute(
+        poolAlias,
+        `SELECT segment_name AS "TABLE_NAME", SUM(NVL(bytes, 0)) AS "SIZE_BYTES"
+         FROM dba_segments
+         WHERE owner = :owner AND segment_type LIKE 'TABLE%'
+         GROUP BY segment_name`,
+        ownerBind
+      ),
+      [],
+      warnings
+    ),
+    runOptionalQuery(
+      'dba_source',
+      dbService.simpleExecute(
+        poolAlias,
+        `SELECT name AS "OBJECT_NAME", type AS "OBJECT_TYPE", line AS "LINE", text AS "TEXT"
+         FROM dba_source
+         WHERE owner = :owner
+           AND line <= 4000
+           AND type IN ('PACKAGE', 'PACKAGE BODY', 'PROCEDURE', 'FUNCTION', 'TRIGGER', 'TYPE', 'TYPE BODY')
+         ORDER BY name, type, line`,
+        ownerBind
+      ),
+      [],
+      warnings
+    ),
+    runOptionalQuery(
+      'dba_views',
+      dbService.simpleExecute(
+        poolAlias,
+        `SELECT view_name AS "VIEW_NAME", text AS "TEXT"
+         FROM dba_views
+         WHERE owner = :owner
+         ORDER BY view_name`,
+        ownerBind
+      ),
+      [],
+      warnings
+    )
+  ]);
 
-    dbService.simpleExecute(
-      poolAlias,
-      `SELECT table_name AS "TABLE_NAME", NVL(num_rows, 0) AS "NUM_ROWS"
-       FROM dba_tables
-       WHERE owner = :owner
-       ORDER BY NVL(num_rows, 0) DESC`,
-      ownerBind
-    ).catch(() => []),
-
-    dbService.simpleExecute(
-      poolAlias,
-      `SELECT segment_name AS "TABLE_NAME", SUM(NVL(bytes, 0)) AS "SIZE_BYTES"
-       FROM dba_segments
-       WHERE owner = :owner AND segment_type LIKE 'TABLE%'
-       GROUP BY segment_name`,
-      ownerBind
-    ).catch(() => []),
-
-    dbService.simpleExecute(
-      poolAlias,
-      `SELECT name AS "OBJECT_NAME", type AS "OBJECT_TYPE", line AS "LINE", text AS "TEXT"
-       FROM dba_source
-       WHERE owner = :owner
-         AND type IN ('PACKAGE', 'PACKAGE BODY', 'PROCEDURE', 'FUNCTION', 'TRIGGER', 'TYPE', 'TYPE BODY')
-       ORDER BY name, type, line`,
-      ownerBind
-    ).catch(() => []),
-
-    dbService.simpleExecute(
-      poolAlias,
-      `SELECT view_name AS "VIEW_NAME", text AS "TEXT"
-       FROM dba_views
-       WHERE owner = :owner
-       ORDER BY view_name`,
-      ownerBind
-    ).catch(() => []),
-
+  const missingComments = await runOptionalQuery(
+    'dba_tab_comments',
     dbService.simpleExecute(
       poolAlias,
       `SELECT COUNT(*) AS "CNT"
        FROM dba_tab_comments
        WHERE owner = :owner AND comments IS NULL AND table_name NOT LIKE 'BIN$%'`,
       ownerBind
-    ).catch(() => [{ CNT: 0 }])
-  ]);
+    ),
+    [{ CNT: 0 }],
+    warnings
+  );
 
   // Merge table row counts & segment sizes
   const sizeByTable = new Map();
@@ -910,16 +1038,24 @@ async function collectSchemaMigrationMetadata(db, owner) {
     SIZE_BYTES: sizeByTable.get(r.TABLE_NAME) || 0
   }));
 
-  // Group DBA_SOURCE lines per (OBJECT_NAME, OBJECT_TYPE)
+  // Group DBA_SOURCE lines per (OBJECT_NAME, OBJECT_TYPE) with a total memory cap
   const sourceMap = new Map();
+  let totalSourceBytes = 0;
+  let sourcesTruncated = false;
   for (const row of sourceRows || []) {
     const key = `${row.OBJECT_TYPE}::${row.OBJECT_NAME}`;
     if (!sourceMap.has(key)) {
       sourceMap.set(key, { name: row.OBJECT_NAME, type: row.OBJECT_TYPE, lines: [] });
     }
     const bucket = sourceMap.get(key);
+    const lineText = row.TEXT || '';
     if (bucket.lines.length < 4000) {
-      bucket.lines.push(row.TEXT || '');
+      if (totalSourceBytes + lineText.length > MAX_TOTAL_SOURCE_BYTES) {
+        sourcesTruncated = true;
+        break;
+      }
+      totalSourceBytes += lineText.length;
+      bucket.lines.push(lineText);
     }
   }
   const sources = Array.from(sourceMap.values()).map(b => ({
@@ -929,11 +1065,20 @@ async function collectSchemaMigrationMetadata(db, owner) {
   }));
 
   for (const v of viewRows || []) {
+    const viewText = v.TEXT || '';
+    if (totalSourceBytes + viewText.length > MAX_TOTAL_SOURCE_BYTES) {
+      sourcesTruncated = true;
+      break;
+    }
+    totalSourceBytes += viewText.length;
     sources.push({
       name: v.VIEW_NAME,
       type: 'VIEW',
-      text: v.TEXT || ''
+      text: viewText
     });
+  }
+  if (sourcesTruncated) {
+    warnings.push(`Source text truncated at ${MAX_TOTAL_SOURCE_BYTES} bytes to protect server memory.`);
   }
 
   return {
@@ -946,7 +1091,145 @@ async function collectSchemaMigrationMetadata(db, owner) {
     db_links: dbLinks || [],
     table_volumes: tableVolumes,
     sources,
-    missing_comments_count: Number(missingComments?.[0]?.CNT || 0)
+    missing_comments_count: Number(missingComments?.[0]?.CNT || 0),
+    warnings
+  };
+}
+
+/**
+ * Lightweight aggregate summary used by the MCP getSchemaMigrationMetadata tool so it
+ * does not materialize full dba_source / dba_views bodies in Node.js memory just to count them.
+ */
+async function collectSchemaMigrationSummary(db, owner) {
+  const ep = getEndpointRecord(db);
+  const poolAlias = ep.poolAlias;
+  const warnings = [];
+
+  if (ep.dbType !== 'oracle') {
+    const lowerOwner = String(owner || '').trim().toLowerCase();
+    const [objCountRows, colCountRows] = await Promise.all([
+      dbService.simpleExecute(
+        poolAlias,
+        `SELECT COUNT(*)::int AS "CNT" FROM information_schema.tables WHERE table_schema = $1`,
+        [lowerOwner]
+      ),
+      dbService.simpleExecute(
+        poolAlias,
+        `SELECT COUNT(*)::int AS "CNT" FROM information_schema.columns WHERE table_schema = $1`,
+        [lowerOwner]
+      )
+    ]);
+    return {
+      db,
+      owner,
+      dbType: ep.dbType,
+      objectCount: Number(objCountRows?.[0]?.CNT || 0),
+      columnCount: Number(colCountRows?.[0]?.CNT || 0),
+      sourceUnitCount: 0,
+      invalidObjectCount: 0,
+      dbLinkCount: 0,
+      missingCommentsCount: 0,
+      topTableVolumes: [],
+      warnings
+    };
+  }
+
+  const upperOwner = String(owner || '').trim().toUpperCase();
+  const ownerBind = { owner: { dir: oracledb.BIND_IN, type: oracledb.STRING, val: upperOwner } };
+
+  const [objRows, colRows] = await Promise.all([
+    dbService.simpleExecute(
+      poolAlias,
+      `SELECT COUNT(*) AS "TOTAL",
+              SUM(CASE WHEN status != 'VALID' THEN 1 ELSE 0 END) AS "INVALID",
+              SUM(CASE WHEN object_type IN ('PACKAGE', 'PACKAGE BODY', 'PROCEDURE', 'FUNCTION', 'TRIGGER', 'TYPE', 'TYPE BODY', 'VIEW') THEN 1 ELSE 0 END) AS "SOURCE_UNITS"
+       FROM dba_objects
+       WHERE owner = :owner
+         AND object_name NOT LIKE 'BIN$%'
+         AND object_type NOT IN ('TABLE PARTITION', 'INDEX PARTITION', 'LOB', 'LOB PARTITION')`,
+      ownerBind
+    ),
+    dbService.simpleExecute(
+      poolAlias,
+      `SELECT COUNT(*) AS "CNT" FROM dba_tab_columns WHERE owner = :owner`,
+      ownerBind
+    )
+  ]);
+
+  const [dbLinkRows, missingComments, topTables, segmentSizes] = await Promise.all([
+    runOptionalQuery(
+      'dba_db_links',
+      dbService.simpleExecute(
+        poolAlias,
+        `SELECT COUNT(*) AS "CNT" FROM dba_db_links WHERE owner IN (:owner, 'PUBLIC')`,
+        ownerBind
+      ),
+      [{ CNT: 0 }],
+      warnings
+    ),
+    runOptionalQuery(
+      'dba_tab_comments',
+      dbService.simpleExecute(
+        poolAlias,
+        `SELECT COUNT(*) AS "CNT"
+         FROM dba_tab_comments
+         WHERE owner = :owner AND comments IS NULL AND table_name NOT LIKE 'BIN$%'`,
+        ownerBind
+      ),
+      [{ CNT: 0 }],
+      warnings
+    ),
+    runOptionalQuery(
+      'dba_tables',
+      dbService.simpleExecute(
+        poolAlias,
+        `SELECT table_name AS "TABLE_NAME", NVL(num_rows, 0) AS "NUM_ROWS"
+         FROM (
+           SELECT table_name, num_rows FROM dba_tables WHERE owner = :owner ORDER BY NVL(num_rows, 0) DESC
+         )
+         WHERE ROWNUM <= 20`,
+        ownerBind
+      ),
+      [],
+      warnings
+    ),
+    runOptionalQuery(
+      'dba_segments',
+      dbService.simpleExecute(
+        poolAlias,
+        `SELECT segment_name AS "TABLE_NAME", SUM(NVL(bytes, 0)) AS "SIZE_BYTES"
+         FROM dba_segments
+         WHERE owner = :owner AND segment_type LIKE 'TABLE%'
+         GROUP BY segment_name`,
+        ownerBind
+      ),
+      [],
+      warnings
+    )
+  ]);
+
+  const sizeByTable = new Map();
+  for (const s of segmentSizes || []) {
+    sizeByTable.set(s.TABLE_NAME, Number(s.SIZE_BYTES || 0));
+  }
+  const topTableVolumes = (topTables || []).map(r => ({
+    TABLE_NAME: r.TABLE_NAME,
+    NUM_ROWS: Number(r.NUM_ROWS || 0),
+    SIZE_BYTES: sizeByTable.get(r.TABLE_NAME) || 0
+  }));
+
+  return {
+    db,
+    owner: upperOwner,
+    dbType: 'oracle',
+    objectCount: Number(objRows?.[0]?.TOTAL || 0),
+    columnCount: Number(colRows?.[0]?.CNT || 0),
+    sourceUnitCount: Number(objRows?.[0]?.SOURCE_UNITS || 0),
+    invalidObjectCount: Number(objRows?.[0]?.INVALID || 0),
+    dbLinkCount: Number(dbLinkRows?.[0]?.CNT || 0),
+    missingCommentsCount: Number(missingComments?.[0]?.CNT || 0),
+    topTableVolumes,
+    warnings
   };
 }
 
@@ -991,89 +1274,103 @@ function normalizeTableMetadataRows(constraintRows, indexRows) {
 async function collectTableMigrationMetadata(db, owner, tableName) {
   const ep = getEndpointRecord(db);
   const poolAlias = ep.poolAlias;
+  const warnings = [];
 
   if (ep.dbType !== 'oracle') {
     const lowerOwner = String(owner || '').trim().toLowerCase();
     const lowerTable = String(tableName || '').trim().toLowerCase();
     const pgBinds = [lowerOwner, lowerTable];
 
-    const [columns, tableComments, constraintRows, indexRows] = await Promise.all([
-      dbService.simpleExecute(
-        poolAlias,
-        `SELECT c.column_name AS "COLUMN_NAME",
-                c.data_type AS "DATA_TYPE",
-                c.character_maximum_length AS "DATA_LENGTH",
-                c.numeric_precision AS "DATA_PRECISION",
-                c.numeric_scale AS "DATA_SCALE",
-                CASE WHEN c.is_nullable = 'YES' THEN 'Y' ELSE 'N' END AS "NULLABLE",
-                c.column_default AS "DATA_DEFAULT",
-                pg_catalog.col_description(cls.oid, c.ordinal_position::int) AS "COMMENTS"
-         FROM information_schema.columns c
-         LEFT JOIN pg_catalog.pg_namespace ns ON ns.nspname = c.table_schema
-         LEFT JOIN pg_catalog.pg_class cls ON cls.relnamespace = ns.oid AND cls.relname = c.table_name
-         WHERE c.table_schema = $1 AND c.table_name = $2
-         ORDER BY c.ordinal_position`,
-        pgBinds
-      ).catch(() => []),
+    const columns = await dbService.simpleExecute(
+      poolAlias,
+      `SELECT c.column_name AS "COLUMN_NAME",
+              c.data_type AS "DATA_TYPE",
+              c.character_maximum_length AS "DATA_LENGTH",
+              c.numeric_precision AS "DATA_PRECISION",
+              c.numeric_scale AS "DATA_SCALE",
+              CASE WHEN c.is_nullable = 'YES' THEN 'Y' ELSE 'N' END AS "NULLABLE",
+              c.column_default AS "DATA_DEFAULT",
+              pg_catalog.col_description(cls.oid, c.ordinal_position::int) AS "COMMENTS"
+       FROM information_schema.columns c
+       LEFT JOIN pg_catalog.pg_namespace ns ON ns.nspname = c.table_schema
+       LEFT JOIN pg_catalog.pg_class cls ON cls.relnamespace = ns.oid AND cls.relname = c.table_name
+       WHERE c.table_schema = $1 AND c.table_name = $2
+       ORDER BY c.ordinal_position`,
+      pgBinds
+    );
 
-      dbService.simpleExecute(
-        poolAlias,
-        `SELECT pg_catalog.obj_description(cls.oid, 'pg_class') AS "COMMENTS"
-         FROM pg_catalog.pg_class cls
-         JOIN pg_catalog.pg_namespace ns ON ns.oid = cls.relnamespace
-         WHERE ns.nspname = $1 AND cls.relname = $2`,
-        pgBinds
-      ).catch(() => []),
-
-      dbService.simpleExecute(
-        poolAlias,
-        `SELECT con.conname AS "CONSTRAINT_NAME",
-                CASE con.contype
-                  WHEN 'p' THEN 'P'
-                  WHEN 'u' THEN 'U'
-                  WHEN 'f' THEN 'R'
-                  WHEN 'c' THEN 'C'
-                  ELSE UPPER(con.contype::text)
-                END AS "CONSTRAINT_TYPE",
-                pg_catalog.pg_get_constraintdef(con.oid) AS "SEARCH_CONDITION",
-                CASE con.confdeltype
-                  WHEN 'c' THEN 'CASCADE'
-                  WHEN 'n' THEN 'SET NULL'
-                  WHEN 'd' THEN 'SET DEFAULT'
-                  WHEN 'r' THEN 'RESTRICT'
-                  ELSE 'NO ACTION'
-                END AS "DELETE_RULE",
-                att.attname AS "COLUMN_NAME",
-                u.ord AS "POSITION",
-                refcls.relname AS "REF_TABLE"
-         FROM pg_catalog.pg_constraint con
-         JOIN pg_catalog.pg_class cls ON cls.oid = con.conrelid
-         JOIN pg_catalog.pg_namespace ns ON ns.oid = cls.relnamespace
-         LEFT JOIN pg_catalog.pg_class refcls ON refcls.oid = con.confrelid
-         LEFT JOIN LATERAL unnest(con.conkey) WITH ORDINALITY AS u(attnum, ord) ON true
-         LEFT JOIN pg_catalog.pg_attribute att ON att.attrelid = cls.oid AND att.attnum = u.attnum
-         WHERE ns.nspname = $1 AND cls.relname = $2
-           AND con.contype IN ('p', 'u', 'f', 'c')
-         ORDER BY con.conname, u.ord`,
-        pgBinds
-      ).catch(() => []),
-
-      dbService.simpleExecute(
-        poolAlias,
-        `SELECT idxcls.relname AS "INDEX_NAME",
-                CASE WHEN idx.indisunique THEN 'UNIQUE' ELSE 'NONUNIQUE' END AS "UNIQUENESS",
-                att.attname AS "COLUMN_NAME",
-                u.ord AS "POS"
-         FROM pg_catalog.pg_index idx
-         JOIN pg_catalog.pg_class tbl ON tbl.oid = idx.indrelid
-         JOIN pg_catalog.pg_namespace ns ON ns.oid = tbl.relnamespace
-         JOIN pg_catalog.pg_class idxcls ON idxcls.oid = idx.indexrelid
-         LEFT JOIN LATERAL unnest(idx.indkey) WITH ORDINALITY AS u(attnum, ord) ON true
-         LEFT JOIN pg_catalog.pg_attribute att ON att.attrelid = tbl.oid AND att.attnum = u.attnum
-         WHERE ns.nspname = $1 AND tbl.relname = $2
-         ORDER BY idxcls.relname, u.ord`,
-        pgBinds
-      ).catch(() => [])
+    const [tableComments, constraintRows, indexRows] = await Promise.all([
+      runOptionalQuery(
+        'pg_class(comments)',
+        dbService.simpleExecute(
+          poolAlias,
+          `SELECT pg_catalog.obj_description(cls.oid, 'pg_class') AS "COMMENTS"
+           FROM pg_catalog.pg_class cls
+           JOIN pg_catalog.pg_namespace ns ON ns.oid = cls.relnamespace
+           WHERE ns.nspname = $1 AND cls.relname = $2`,
+          pgBinds
+        ),
+        [],
+        warnings
+      ),
+      runOptionalQuery(
+        'pg_constraint',
+        dbService.simpleExecute(
+          poolAlias,
+          `SELECT con.conname AS "CONSTRAINT_NAME",
+                  CASE con.contype
+                    WHEN 'p' THEN 'P'
+                    WHEN 'u' THEN 'U'
+                    WHEN 'f' THEN 'R'
+                    WHEN 'c' THEN 'C'
+                    ELSE UPPER(con.contype::text)
+                  END AS "CONSTRAINT_TYPE",
+                  pg_catalog.pg_get_constraintdef(con.oid) AS "SEARCH_CONDITION",
+                  CASE con.confdeltype
+                    WHEN 'c' THEN 'CASCADE'
+                    WHEN 'n' THEN 'SET NULL'
+                    WHEN 'd' THEN 'SET DEFAULT'
+                    WHEN 'r' THEN 'RESTRICT'
+                    ELSE 'NO ACTION'
+                  END AS "DELETE_RULE",
+                  att.attname AS "COLUMN_NAME",
+                  u.ord AS "POSITION",
+                  refcls.relname AS "REF_TABLE"
+           FROM pg_catalog.pg_constraint con
+           JOIN pg_catalog.pg_class cls ON cls.oid = con.conrelid
+           JOIN pg_catalog.pg_namespace ns ON ns.oid = cls.relnamespace
+           LEFT JOIN pg_catalog.pg_class refcls ON refcls.oid = con.confrelid
+           LEFT JOIN LATERAL unnest(con.conkey) WITH ORDINALITY AS u(attnum, ord) ON true
+           LEFT JOIN pg_catalog.pg_attribute att ON att.attrelid = cls.oid AND att.attnum = u.attnum
+           WHERE ns.nspname = $1 AND cls.relname = $2
+             AND con.contype IN ('p', 'u', 'f', 'c')
+           ORDER BY con.conname, u.ord`,
+          pgBinds
+        ),
+        [],
+        warnings
+      ),
+      runOptionalQuery(
+        'pg_index',
+        dbService.simpleExecute(
+          poolAlias,
+          `SELECT idxcls.relname AS "INDEX_NAME",
+                  CASE WHEN idx.indisunique THEN 'UNIQUE' ELSE 'NONUNIQUE' END AS "UNIQUENESS",
+                  att.attname AS "COLUMN_NAME",
+                  u.ord AS "POS"
+           FROM pg_catalog.pg_index idx
+           JOIN pg_catalog.pg_class tbl ON tbl.oid = idx.indrelid
+           JOIN pg_catalog.pg_namespace ns ON ns.oid = tbl.relnamespace
+           JOIN pg_catalog.pg_class idxcls ON idxcls.oid = idx.indexrelid
+           LEFT JOIN LATERAL unnest(idx.indkey) WITH ORDINALITY AS u(attnum, ord) ON true
+           LEFT JOIN pg_catalog.pg_attribute att ON att.attrelid = tbl.oid AND att.attnum = u.attnum
+           WHERE ns.nspname = $1 AND tbl.relname = $2
+           ORDER BY idxcls.relname, u.ord`,
+          pgBinds
+        ),
+        [],
+        warnings
+      )
     ]);
 
     const { constraints, indexes } = normalizeTableMetadataRows(constraintRows, indexRows);
@@ -1085,7 +1382,8 @@ async function collectTableMigrationMetadata(db, owner, tableName) {
       table_comment: tableComments?.[0]?.COMMENTS || null,
       columns: columns || [],
       constraints,
-      indexes
+      indexes,
+      warnings
     };
   }
 
@@ -1096,56 +1394,69 @@ async function collectTableMigrationMetadata(db, owner, tableName) {
     table_name: { dir: oracledb.BIND_IN, type: oracledb.STRING, val: upperTable }
   };
 
-  const [columns, tableComments, constraintRows, indexRows] = await Promise.all([
-    dbService.simpleExecute(
-      poolAlias,
-      `SELECT c.column_name AS "COLUMN_NAME", c.data_type AS "DATA_TYPE",
-              c.data_length AS "DATA_LENGTH", c.data_precision AS "DATA_PRECISION",
-              c.data_scale AS "DATA_SCALE", c.nullable AS "NULLABLE",
-              c.data_default AS "DATA_DEFAULT", cm.comments AS "COMMENTS"
-       FROM dba_tab_columns c
-       LEFT JOIN dba_col_comments cm
-         ON cm.owner = c.owner AND cm.table_name = c.table_name AND cm.column_name = c.column_name
-       WHERE c.owner = :owner AND c.table_name = :table_name
-       ORDER BY c.column_id`,
-      binds
-    ).catch(() => []),
+  const columns = await dbService.simpleExecute(
+    poolAlias,
+    `SELECT c.column_name AS "COLUMN_NAME", c.data_type AS "DATA_TYPE",
+            c.data_length AS "DATA_LENGTH", c.data_precision AS "DATA_PRECISION",
+            c.data_scale AS "DATA_SCALE", c.nullable AS "NULLABLE",
+            c.data_default AS "DATA_DEFAULT", cm.comments AS "COMMENTS"
+     FROM dba_tab_columns c
+     LEFT JOIN dba_col_comments cm
+       ON cm.owner = c.owner AND cm.table_name = c.table_name AND cm.column_name = c.column_name
+     WHERE c.owner = :owner AND c.table_name = :table_name
+     ORDER BY c.column_id`,
+    binds
+  );
 
-    dbService.simpleExecute(
-      poolAlias,
-      `SELECT comments AS "COMMENTS" FROM dba_tab_comments WHERE owner = :owner AND table_name = :table_name`,
-      binds
-    ).catch(() => []),
-
-    dbService.simpleExecute(
-      poolAlias,
-      `SELECT con.constraint_name AS "CONSTRAINT_NAME",
-              con.constraint_type AS "CONSTRAINT_TYPE",
-              con.search_condition AS "SEARCH_CONDITION",
-              con.delete_rule AS "DELETE_RULE",
-              cc.column_name AS "COLUMN_NAME",
-              cc.position AS "POSITION",
-              rcon.table_name AS "REF_TABLE"
-       FROM dba_constraints con
-       LEFT JOIN dba_cons_columns cc
-         ON cc.owner = con.owner AND cc.constraint_name = con.constraint_name
-       LEFT JOIN dba_constraints rcon
-         ON rcon.owner = con.r_owner AND rcon.constraint_name = con.r_constraint_name
-       WHERE con.owner = :owner AND con.table_name = :table_name
-         AND con.constraint_type IN ('P', 'U', 'R', 'C')
-       ORDER BY con.constraint_name, cc.position`,
-      binds
-    ).catch(() => []),
-
-    dbService.simpleExecute(
-      poolAlias,
-      `SELECT i.index_name AS "INDEX_NAME", i.uniqueness AS "UNIQUENESS", ic.column_name AS "COLUMN_NAME", ic.column_position AS "POS"
-       FROM dba_indexes i
-       JOIN dba_ind_columns ic ON ic.index_owner = i.owner AND ic.index_name = i.index_name
-       WHERE i.table_owner = :owner AND i.table_name = :table_name
-       ORDER BY i.index_name, ic.column_position`,
-      binds
-    ).catch(() => [])
+  const [tableComments, constraintRows, indexRows] = await Promise.all([
+    runOptionalQuery(
+      'dba_tab_comments',
+      dbService.simpleExecute(
+        poolAlias,
+        `SELECT comments AS "COMMENTS" FROM dba_tab_comments WHERE owner = :owner AND table_name = :table_name`,
+        binds
+      ),
+      [],
+      warnings
+    ),
+    runOptionalQuery(
+      'dba_constraints',
+      dbService.simpleExecute(
+        poolAlias,
+        `SELECT con.constraint_name AS "CONSTRAINT_NAME",
+                con.constraint_type AS "CONSTRAINT_TYPE",
+                con.search_condition AS "SEARCH_CONDITION",
+                con.delete_rule AS "DELETE_RULE",
+                cc.column_name AS "COLUMN_NAME",
+                cc.position AS "POSITION",
+                rcon.table_name AS "REF_TABLE"
+         FROM dba_constraints con
+         LEFT JOIN dba_cons_columns cc
+           ON cc.owner = con.owner AND cc.constraint_name = con.constraint_name
+         LEFT JOIN dba_constraints rcon
+           ON rcon.owner = con.r_owner AND rcon.constraint_name = con.r_constraint_name
+         WHERE con.owner = :owner AND con.table_name = :table_name
+           AND con.constraint_type IN ('P', 'U', 'R', 'C')
+         ORDER BY con.constraint_name, cc.position`,
+        binds
+      ),
+      [],
+      warnings
+    ),
+    runOptionalQuery(
+      'dba_indexes',
+      dbService.simpleExecute(
+        poolAlias,
+        `SELECT i.index_name AS "INDEX_NAME", i.uniqueness AS "UNIQUENESS", ic.column_name AS "COLUMN_NAME", ic.column_position AS "POS"
+         FROM dba_indexes i
+         JOIN dba_ind_columns ic ON ic.index_owner = i.owner AND ic.index_name = i.index_name
+         WHERE i.table_owner = :owner AND i.table_name = :table_name
+         ORDER BY i.index_name, ic.column_position`,
+        binds
+      ),
+      [],
+      warnings
+    )
   ]);
 
   const { constraints, indexes } = normalizeTableMetadataRows(constraintRows, indexRows);
@@ -1158,7 +1469,8 @@ async function collectTableMigrationMetadata(db, owner, tableName) {
     table_comment: tableComments?.[0]?.COMMENTS || null,
     columns: columns || [],
     constraints,
-    indexes
+    indexes,
+    warnings
   };
 }
 
@@ -1172,5 +1484,6 @@ module.exports = {
   checkoutProjectBranch,
   checkoutWorkPackageBranch,
   collectSchemaMigrationMetadata,
+  collectSchemaMigrationSummary,
   collectTableMigrationMetadata
 };

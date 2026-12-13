@@ -14,8 +14,10 @@
  * limitations under the License.
  */
 
-import { ChangeDetectorRef, Component, EventEmitter, Input, OnChanges, OnInit, Output, SimpleChanges } from '@angular/core';
+import { ChangeDetectorRef, Component, EventEmitter, Input, OnChanges, OnDestroy, OnInit, Output, SimpleChanges } from '@angular/core';
 import { MatSnackBar } from '@angular/material/snack-bar';
+import { Subject } from 'rxjs';
+import { takeUntil } from 'rxjs/operators';
 import { RestService } from '../../services/rest.service';
 
 export interface ModernizationProgramSummary {
@@ -76,13 +78,14 @@ export interface ModernizationProgramDetail {
   styleUrls: ['./modernization-program.component.css'],
   standalone: false
 })
-export class ModernizationProgramComponent implements OnInit, OnChanges {
+export class ModernizationProgramComponent implements OnInit, OnChanges, OnDestroy {
+  private destroy$ = new Subject<void>();
   @Input() selectedDb: string = '';
   @Input() selectedRepo: string = '';
   @Input() memoryRepoName: string = 'visulate-memory';
   @Input() associations: Array<{ db: string; repo: string; role: string }> = [];
   @Input() localRepos: string[] = [];
-  @Input() databaseConnections: Array<{ endpoint: string; description: string; dbType: string }> = [];
+  @Input() databaseConnections: Array<{ endpoint: string; description: string; dbType?: string }> = [];
   @Input() initialSchema: string = '';
 
   @Output() openDocument = new EventEmitter<{ repo: string; path: string; mdMode?: 'edit' | 'preview' }>();
@@ -143,11 +146,22 @@ export class ModernizationProgramComponent implements OnInit, OnChanges {
     this.loadPrograms();
   }
 
+  ngOnDestroy(): void {
+    this.destroy$.next();
+    this.destroy$.complete();
+  }
+
   ngOnChanges(changes: SimpleChanges): void {
     if (changes['localRepos'] || changes['memoryRepoName']) {
       this.rebuildCodeRepos();
     }
-    if (changes['selectedDb'] || changes['selectedRepo'] || changes['initialSchema'] || changes['associations']) {
+    if (
+      changes['selectedDb'] ||
+      changes['selectedRepo'] ||
+      changes['initialSchema'] ||
+      changes['associations'] ||
+      changes['databaseConnections']
+    ) {
       this.prefillNewFormDefaults();
     }
   }
@@ -211,7 +225,7 @@ export class ModernizationProgramComponent implements OnInit, OnChanges {
   public loadPrograms(selectKey?: string): void {
     if (typeof this.restService.listModernizationPrograms$ !== 'function') return;
     this.isLoading = true;
-    this.restService.listModernizationPrograms$().subscribe({
+    this.restService.listModernizationPrograms$().pipe(takeUntil(this.destroy$)).subscribe({
       next: (res) => {
         this.isLoading = false;
         this.programs = res?.programs || [];
@@ -247,16 +261,19 @@ export class ModernizationProgramComponent implements OnInit, OnChanges {
       this.activeProgram = null;
       return;
     }
-    const [repo, slug] = this.selectedProgramKey.split('::');
+    const requestedKey = this.selectedProgramKey;
+    const [repo, slug] = requestedKey.split('::');
     if (!repo || !slug) return;
     this.isLoading = true;
-    this.restService.getModernizationProgram$(repo, slug).subscribe({
+    this.restService.getModernizationProgram$(repo, slug).pipe(takeUntil(this.destroy$)).subscribe({
       next: (detail) => {
+        if (requestedKey !== this.selectedProgramKey) return;
         this.isLoading = false;
         this.activeProgram = detail;
         this.cdRef.markForCheck();
       },
       error: (err) => {
+        if (requestedKey !== this.selectedProgramKey) return;
         this.isLoading = false;
         this.snackBar.open(`Failed to load project: ${err.error?.error || err.message}`, 'Dismiss', { duration: 5000 });
         this.cdRef.markForCheck();
@@ -291,7 +308,7 @@ export class ModernizationProgramComponent implements OnInit, OnChanges {
       createBranch: this.newCreateBranch,
       targetStack: (this.newTargetStack || '').trim(),
       downtimeNotes: (this.newDowntimeNotes || '').trim()
-    }).subscribe({
+    }).pipe(takeUntil(this.destroy$)).subscribe({
       next: (created) => {
         this.isBusyAction = false;
         this.showNewForm = false;
@@ -320,7 +337,7 @@ export class ModernizationProgramComponent implements OnInit, OnChanges {
       return;
     }
     this.isBusyAction = true;
-    this.restService.deleteModernizationProgram$(programRepo, slug).subscribe({
+    this.restService.deleteModernizationProgram$(programRepo, slug).pipe(takeUntil(this.destroy$)).subscribe({
       next: () => {
         this.isBusyAction = false;
         this.snackBar.open(`Deleted project '${manifest.title}'`, 'Dismiss', { duration: 3500 });
@@ -341,7 +358,7 @@ export class ModernizationProgramComponent implements OnInit, OnChanges {
     if (!this.activeProgram) return;
     const { programRepo, slug } = this.activeProgram;
     this.isBusyAction = true;
-    this.restService.checkoutModernizationBranch$(programRepo, slug).subscribe({
+    this.restService.checkoutModernizationBranch$(programRepo, slug).pipe(takeUntil(this.destroy$)).subscribe({
       next: (updated) => {
         this.isBusyAction = false;
         this.activeProgram = updated;
@@ -363,7 +380,7 @@ export class ModernizationProgramComponent implements OnInit, OnChanges {
     this.isBusyAction = true;
     this.restService.updateModernizationProgram$(programRepo, slug, {
       gateAction: { gate, action }
-    }).subscribe({
+    }).pipe(takeUntil(this.destroy$)).subscribe({
       next: (updated) => {
         this.isBusyAction = false;
         this.activeProgram = updated;
@@ -387,7 +404,7 @@ export class ModernizationProgramComponent implements OnInit, OnChanges {
     const { programRepo, slug } = this.activeProgram;
     this.restService.updateModernizationProgram$(programRepo, slug, {
       workPackageUpdate: { id: wp.id, status: newStatus }
-    }).subscribe({
+    }).pipe(takeUntil(this.destroy$)).subscribe({
       next: (updated) => {
         this.activeProgram = updated;
         this.cdRef.markForCheck();
@@ -402,7 +419,7 @@ export class ModernizationProgramComponent implements OnInit, OnChanges {
     if (!this.activeProgram) return;
     const { programRepo, slug } = this.activeProgram;
     this.isBusyAction = true;
-    this.restService.checkoutWorkPackageBranch$(programRepo, slug, wp.id).subscribe({
+    this.restService.checkoutWorkPackageBranch$(programRepo, slug, wp.id).pipe(takeUntil(this.destroy$)).subscribe({
       next: (res) => {
         this.isBusyAction = false;
         this.snackBar.open(

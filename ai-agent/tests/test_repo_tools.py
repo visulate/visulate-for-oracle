@@ -382,3 +382,122 @@ def test_get_ai_model_selects_vertex_and_override_models(monkeypatch):
     assert get_ai_model() == "gemini-3.8-flash"
     monkeypatch.setenv("VISULATE_AI_MODEL", "gemini-custom-model")
     assert get_ai_model() == "gemini-custom-model"
+
+
+@pytest.mark.asyncio
+async def test_code_review_security_and_logic_regressions(tmp_path, monkeypatch):
+    import json
+    import os
+    from common.repo_tools import _safe_repo_target, _validate_verification_argv, run_repo_verification
+    from common.jobs import JobRegistry
+    from common.context import cancelled_sessions, ui_context_var
+    from common.file_changes import normalize_llm_escaped_newlines
+    from migration_agent.engine import OracleToPostgresAdapter
+    from review_agent.scanner import _scan_added_lines_in_diff, _check_design_consistency
+
+    # 1. Internal symlink to .git must be rejected by _safe_repo_target
+    repo_dir = tmp_path / "sec-repo"
+    (repo_dir / ".git" / "hooks").mkdir(parents=True)
+    (repo_dir / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+    os.symlink(str(repo_dir / ".git"), str(repo_dir / "link_git"))
+    with pytest.raises(ValueError):
+        _safe_repo_target(str(repo_dir), "link_git/config")
+    with pytest.raises(ValueError):
+        _safe_repo_target(str(repo_dir), "link_git/hooks/post-checkout")
+
+    # 2. run_repo_verification blocks make --eval, ${}, absolute/.. paths, and strips secrets from env
+    ok, _, _ = _validate_verification_argv(["make", "--eval=${shell id}", "test"], str(repo_dir))
+    assert ok is False
+    ok, _, _ = _validate_verification_argv(["make", "SHELL=/bin/sh", "test"], str(repo_dir))
+    assert ok is False
+    ok, _, _ = _validate_verification_argv(["python3", "-m", "json.tool", "/etc/passwd"], str(repo_dir))
+    assert ok is False
+    ok, _, _ = _validate_verification_argv(["pytest", "../other_user/test.py"], str(repo_dir))
+    assert ok is False
+
+    # Env secret stripping verification via real subprocess
+    monkeypatch.setenv("GIT_REPOS_DIR", str(tmp_path))
+    monkeypatch.setenv("GIT_MODE", "local")
+    monkeypatch.setenv("GOOGLE_API_KEY", "SUPER_SECRET_TEST_KEY_12345")
+    (repo_dir / "test_env_leak.py").write_text(
+        "import os\ndef test_no_secret():\n    assert 'GOOGLE_API_KEY' not in os.environ\n",
+        encoding="utf-8",
+    )
+    tok = ui_context_var.set({"projectId": "sec-repo"})
+    try:
+        import sys
+        # Use PATH pytest or python3 -m pytest
+        res = json.loads(await run_repo_verification("python3 -m pytest test_env_leak.py -q"))
+        assert res.get("passed") is True, f"Expected env secret to be stripped: {res}"
+    finally:
+        ui_context_var.reset(tok)
+
+    # 3. BackgroundJob._record_file_change reconciles action transitions & create_job clears cancelled_sessions
+    reg = JobRegistry()
+    j1 = reg.create_job("sess-reusable")
+    reg.cancel_job(j1.job_id)
+    assert "sess-reusable" in cancelled_sessions
+    j2 = reg.create_job("sess-reusable")
+    assert "sess-reusable" not in cancelled_sessions
+
+    j2._record_file_change({"repo": "r", "path": "temp.py", "action": "created", "before": "", "after": "x=1\n"})
+    j2._record_file_change({"repo": "r", "path": "temp.py", "action": "deleted", "before": "x=1\n", "after": ""})
+    assert all(fc["path"] != "temp.py" for fc in j2.file_changes)
+
+    j2._record_file_change({"repo": "r", "path": "app.py", "action": "modified", "before": "a=1\n", "after": "a=2\n"})
+    j2._record_file_change({"repo": "r", "path": "app.py", "action": "deleted", "before": "a=2\n", "after": ""})
+    app_fc = next(fc for fc in j2.file_changes if fc["path"] == "app.py")
+    assert app_fc["action"] == "deleted"
+
+    # 4. normalize_llm_escaped_newlines handles comment apostrophes & V$SESSION dollar pairs
+    code_with_apostrophe = "# Don't edit this\\nimport os\\nprint('ok')\\n"
+    fixed_code = normalize_llm_escaped_newlines(code_with_apostrophe, "script.py")
+    assert "\nimport os\n" in fixed_code
+
+    md_with_dollars = "# Views\\nCheck V$SESSION and V$LOCK status\\nNext line\\n"
+    fixed_md = normalize_llm_escaped_newlines(md_with_dollars, "notes.md")
+    assert "\nCheck V$SESSION and V$LOCK status\nNext line\n" in fixed_md
+
+    # 5. DDL generator preserves DEFAULT 'USER', qualifies REFERENCES with schema, and preserves DATA_SCALE=0
+    adapter = OracleToPostgresAdapter()
+    ddl_res = adapter.generate_target_ddl(
+        table_name="AUDIT_LOG",
+        columns=[
+            {"COLUMN_NAME": "ID", "DATA_TYPE": "NUMBER", "DATA_PRECISION": 10, "DATA_SCALE": 0, "NULLABLE": "N"},
+            {"COLUMN_NAME": "ROLE_NAME", "DATA_TYPE": "VARCHAR2", "DATA_LENGTH": 30, "NULLABLE": "N", "DATA_DEFAULT": "'USER'"},
+            {"COLUMN_NAME": "CREATED_BY", "DATA_TYPE": "VARCHAR2", "DATA_LENGTH": 30, "NULLABLE": "N", "DATA_DEFAULT": "USER"},
+        ],
+        constraints=[
+            {"CONSTRAINT_NAME": "FK_TENANT", "CONSTRAINT_TYPE": "R", "columns": ["ID"], "ref_table": "TENANTS", "ref_columns": ["ID"]},
+        ],
+        indexes=[],
+        schema_name="APP_SCHEMA",
+    )
+    ddl_sql = ddl_res["ddl"]
+    assert "DEFAULT 'USER'" in ddl_sql
+    assert "DEFAULT CURRENT_USER" in ddl_sql
+    assert "REFERENCES app_schema.tenants (id)" in ddl_sql
+    assert "id integer" in ddl_sql.lower() or "id bigint" in ddl_sql.lower()
+
+    # 6. Scanner diff parser resets current_file on +++ /dev/null and blocks program.json traversal
+    diff_sample = (
+        "diff --git a/good.py b/good.py\n"
+        "+++ b/good.py\n"
+        "@@ -1,1 +1,1 @@\n"
+        "+x = 1\n"
+        "diff --git a/old.py b/old.py\n"
+        "--- a/old.py\n"
+        "+++ /dev/null\n"
+        "@@ -1,1 +0,0 @@\n"
+        "-eval(user_input)\n"
+    )
+    assert _scan_added_lines_in_diff(diff_sample) == []
+
+    proj_dir = repo_dir / "docs" / "projects" / "demo"
+    proj_dir.mkdir(parents=True)
+    (proj_dir / "program.json").write_text(
+        json.dumps({"gates": {"requirements": {"docPath": "/etc/passwd", "status": "draft"}}}),
+        encoding="utf-8",
+    )
+    issues = _check_design_consistency(str(repo_dir), [])
+    assert any(i["rule"] == "MISSING_MANIFEST_DOC" for i in issues)

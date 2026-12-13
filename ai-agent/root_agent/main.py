@@ -110,15 +110,20 @@ def create_app() -> FastAPI:
             data = await request.json()
             message = data.get("message", "")
             context = data.get("context", {})
-            if isinstance(context, str) and context.strip():
+            context_was_str = isinstance(context, str)
+            if context_was_str and context.strip():
                 try:
                     context = json.loads(context)
                 except Exception as e:
                     logger.warning(f"Failed to parse context string: {e}")
 
             username = data.get("username")
-            if username and isinstance(context, dict) and not context.get("username"):
-                context["username"] = username
+            git_mode = (os.getenv("GIT_MODE") or "local").lower()
+            if isinstance(context, dict):
+                if username:
+                    context["username"] = username
+                elif context_was_str and git_mode == "server":
+                    context.pop("username", None)
 
             auth_token = None
             db_credentials = None
@@ -164,7 +169,7 @@ def create_app() -> FastAPI:
                     preamble += f"- Selected Repository: {project_id}\n"
                     try:
                         from common.repo_tools import format_repo_context_preamble
-                        repo_ctx = format_repo_context_preamble(project_id, username=tenant_user)
+                        repo_ctx = await asyncio.to_thread(format_repo_context_preamble, project_id, username=tenant_user)
                         if repo_ctx:
                             preamble += f"\n{repo_ctx}\n"
                     except Exception as repo_ctx_err:
@@ -421,7 +426,7 @@ def create_app() -> FastAPI:
                                 logger.info(f"Client disconnected after detaching job {job.job_id}; continuing in background.")
                                 break
                             logger.info(f"Client disconnected for session {session_id} (job {job.job_id}). Cancelling agent task.")
-                            job_registry.cancel_job(job.job_id)
+                            job_registry.cancel_job(job.job_id, requester_username=owner_username)
                             break
 
                         updated = await job.wait_for_update(timeout=1.0)
@@ -430,7 +435,10 @@ def create_app() -> FastAPI:
                 finally:
                     # Only cancel the underlying task if the job was NOT detached into the background
                     if not job.detached and not job.is_done:
-                        job_registry.cancel_job(job.job_id)
+                        job_registry.cancel_job(job.job_id, requester_username=owner_username)
+                    if job.is_done:
+                        # Foreground stream has finished draining; release duplicate raw chunk buffer
+                        job.raw_chunks.clear()
 
             return StreamingResponse(
                 response_generator(),

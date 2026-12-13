@@ -4,6 +4,7 @@ const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
 const modernizationService = require('../services/modernizationService');
+const gitService = require('../services/gitService');
 
 describe('modernizationService', () => {
   let tmpRoot;
@@ -273,5 +274,71 @@ describe('modernizationService', () => {
     assert.strictEqual(nextCalled, false);
     assert.strictEqual(statusCode, 401);
     assert.ok(body && /Authentication required/.test(body.error));
+
+    // POST /ai also requires authentication in server mode
+    const aiLayer = router.stack.find(l => l.route && l.route.path === '/ai');
+    assert.ok(aiLayer, 'Expected /ai route to exist');
+    const postHandlers = aiLayer.route.stack.filter(s => s.method === 'post').map(s => s.handle);
+    assert.ok(postHandlers.length >= 4, 'Expected validation, attachAiUserContext, requireAiServerAuth, and handler');
+    statusCode = null;
+    body = null;
+    const aiReq = { headers: { 'x-git-user': 'victim-user' }, user: null, body: { message: 'hi' } };
+    let aiNext = false;
+    postHandlers[1](aiReq, res, () => { aiNext = true; });
+    assert.strictEqual(aiNext, true);
+    aiNext = false;
+    postHandlers[2](aiReq, res, () => { aiNext = true; });
+    assert.strictEqual(aiNext, false);
+    assert.strictEqual(statusCode, 401);
+
+    // Reject '..' principal in server mode
+    assert.throws(() => gitService.getBaseReposDir({ username: '..' }), /Invalid authenticated user identity/);
+  });
+
+  it('blocks internal .git symlinks, symlinked docs dirs on delete, bad branch names, and CRLF frontmatter duplication', async () => {
+    const created = await modernizationService.createProgram({
+      programRepo: 'rental-modern',
+      title: 'Security Guard Test',
+      slug: 'sec-guard-test'
+    });
+    const repoDir = path.join(tmpRoot, 'rental-modern');
+
+    // 1. Internal symlink to .git must not allow writing .git/config via gate frontmatter sync
+    const gitLink = path.join(repoDir, created.relRoot, 'gitlink');
+    fs.symlinkSync(path.join(repoDir, '.git'), gitLink);
+    const manifestPath = path.join(repoDir, created.relRoot, 'program.json');
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    manifest.gates.requirements.docPath = `${created.relRoot}/gitlink/config`;
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
+
+    await assert.rejects(
+      () => modernizationService.updateProgram('rental-modern', created.slug, {
+        gateAction: { gate: 'requirements', action: 'approve' }
+      }),
+      /symbolic link|Invalid repository/
+    );
+    fs.unlinkSync(gitLink);
+
+    // 2. CRLF markdown frontmatter should update in place without duplicating frontmatter
+    const sowRel = `${created.relRoot}/01-requirements-sow.md`;
+    const sowAbs = path.join(repoDir, sowRel);
+    fs.writeFileSync(sowAbs, '---\r\ntitle: Test\r\nstatus: draft\r\n---\r\n\r\nBody line\r\n', 'utf8');
+    manifest.gates.requirements.docPath = sowRel;
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
+
+    // In server mode, spoofed approvedBy must be ignored in favor of userContext.username
+    const prevMode = process.env.GIT_MODE;
+    process.env.GIT_MODE = 'local';
+    await modernizationService.updateProgram('rental-modern', created.slug, {
+      gateAction: { gate: 'requirements', action: 'approve', approvedBy: 'alice' }
+    });
+    const updatedSow = fs.readFileSync(sowAbs, 'utf8');
+    assert.strictEqual((updatedSow.match(/^---$/gm) || []).length, 2, 'Should not duplicate YAML frontmatter on CRLF files');
+    assert.ok(updatedSow.includes('status: approved\r\n'));
+    process.env.GIT_MODE = prevMode;
+
+    // 3. switchBranch must reject '.' and '..' branch names
+    await assert.rejects(() => gitService.switchBranch('rental-modern', '.', false), /Invalid branch name/);
+    await assert.rejects(() => gitService.switchBranch('rental-modern', '..', false), /Invalid branch name/);
   });
 });

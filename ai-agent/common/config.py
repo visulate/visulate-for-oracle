@@ -25,7 +25,22 @@ def is_vertex_ai_enabled() -> bool:
         os.getenv("GOOGLE_CLOUD_PROJECT")
         and not os.getenv("GOOGLE_API_KEY")
         and not os.getenv("GOOGLE_AI_KEY")
+        and not os.getenv("GEMINI_API_KEY")
     )
+
+
+def ensure_vertex_ai_defaults() -> bool:
+    """
+    When Vertex AI mode is enabled, ensures GOOGLE_GENAI_USE_VERTEXAI=true and
+    defaults GOOGLE_CLOUD_LOCATION to the US multi-region 'us' if unset.
+    Returns True if Vertex AI mode is active.
+    """
+    if is_vertex_ai_enabled():
+        os.environ.setdefault("GOOGLE_GENAI_USE_VERTEXAI", "true")
+        if not (os.getenv("GOOGLE_CLOUD_LOCATION") or "").strip():
+            os.environ["GOOGLE_CLOUD_LOCATION"] = "us"
+        return True
+    return False
 
 
 def get_ai_model(default_override: Optional[str] = None) -> str:
@@ -36,13 +51,14 @@ def get_ai_model(default_override: Optional[str] = None) -> str:
       multi-region 'us' endpoint for US data residency, 'eu', or 'global')
       and the Gemini Developer API.
     """
+    vertex_enabled = ensure_vertex_ai_defaults()
     for env_name in ("VISULATE_AI_MODEL", "GEMINI_MODEL", "MODEL"):
         val = (os.getenv(env_name) or "").strip()
         if val:
             return val
     if default_override:
         return default_override
-    return DEFAULT_VERTEX_AI_MODEL if is_vertex_ai_enabled() else DEFAULT_GEMINI_API_MODEL
+    return DEFAULT_VERTEX_AI_MODEL if vertex_enabled else DEFAULT_GEMINI_API_MODEL
 
 
 def get_default_memory_repo_name() -> str:

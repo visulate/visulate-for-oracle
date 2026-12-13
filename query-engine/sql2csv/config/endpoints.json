@@ -9,11 +9,7 @@
     "dbType": "postgres"
   },
   "odoo": {
-    "dsn": "localhost:5432/odoo",
-    "dbType": "postgres"
-  },
-  "property_mgmt": {
-    "dsn": "localhost:5432/property_mgmt",
-    "dbType": "postgres"
+  "dsn": "localhost:5432/odoo",
+  "dbType": "postgres"
   }
 }

@@ -144,35 +144,90 @@ def _unescape_code(
                 continue
 
             # Comments (in multi-line mode, preserve literal `\n` inside comments;
-            # in whole-file double-escaped mode, a line comment ends at literal `\n`)
+            # in whole-file double-escaped mode, a line comment ends at `\n` or literal `\\n` so
+            # apostrophes inside comments like `# Don't edit` never open a fake string literal)
+            if allow_hash_comment and ch == "#":
+                if not whole_file_mode:
+                    nl = text.find("\n", i)
+                    if nl == -1:
+                        out.append(text[i:])
+                        break
+                    out.append(text[i:nl + 1])
+                    i = nl + 1
+                else:
+                    nl = text.find("\n", i)
+                    esc_nl = text.find("\\n", i)
+                    esc_crlf = text.find("\\r\\n", i)
+                    candidates = [p for p in (nl, esc_nl, esc_crlf) if p != -1]
+                    if not candidates:
+                        out.append(text[i:])
+                        break
+                    stop = min(candidates)
+                    out.append(text[i:stop])
+                    out.append("\n")
+                    if stop == esc_crlf:
+                        i = stop + 4
+                    elif stop == esc_nl:
+                        i = stop + 2
+                    else:
+                        i = stop + 1
+                at_line_start = True
+                continue
+            if allow_slash_comment and ch == "/" and i + 1 < n and text[i + 1] == "/":
+                if not whole_file_mode:
+                    nl = text.find("\n", i)
+                    if nl == -1:
+                        out.append(text[i:])
+                        break
+                    out.append(text[i:nl + 1])
+                    i = nl + 1
+                else:
+                    nl = text.find("\n", i)
+                    esc_nl = text.find("\\n", i)
+                    esc_crlf = text.find("\\r\\n", i)
+                    candidates = [p for p in (nl, esc_nl, esc_crlf) if p != -1]
+                    if not candidates:
+                        out.append(text[i:])
+                        break
+                    stop = min(candidates)
+                    out.append(text[i:stop])
+                    out.append("\n")
+                    if stop == esc_crlf:
+                        i = stop + 4
+                    elif stop == esc_nl:
+                        i = stop + 2
+                    else:
+                        i = stop + 1
+                at_line_start = True
+                continue
+            if is_sql and ch == "-" and i + 1 < n and text[i + 1] == "-":
+                if not whole_file_mode:
+                    nl = text.find("\n", i)
+                    if nl == -1:
+                        out.append(text[i:])
+                        break
+                    out.append(text[i:nl + 1])
+                    i = nl + 1
+                else:
+                    nl = text.find("\n", i)
+                    esc_nl = text.find("\\n", i)
+                    esc_crlf = text.find("\\r\\n", i)
+                    candidates = [p for p in (nl, esc_nl, esc_crlf) if p != -1]
+                    if not candidates:
+                        out.append(text[i:])
+                        break
+                    stop = min(candidates)
+                    out.append(text[i:stop])
+                    out.append("\n")
+                    if stop == esc_crlf:
+                        i = stop + 4
+                    elif stop == esc_nl:
+                        i = stop + 2
+                    else:
+                        i = stop + 1
+                at_line_start = True
+                continue
             if not whole_file_mode:
-                if allow_hash_comment and ch == "#":
-                    nl = text.find("\n", i)
-                    if nl == -1:
-                        out.append(text[i:])
-                        break
-                    out.append(text[i:nl + 1])
-                    i = nl + 1
-                    at_line_start = True
-                    continue
-                if allow_slash_comment and ch == "/" and i + 1 < n and text[i + 1] == "/":
-                    nl = text.find("\n", i)
-                    if nl == -1:
-                        out.append(text[i:])
-                        break
-                    out.append(text[i:nl + 1])
-                    i = nl + 1
-                    at_line_start = True
-                    continue
-                if is_sql and ch == "-" and i + 1 < n and text[i + 1] == "-":
-                    nl = text.find("\n", i)
-                    if nl == -1:
-                        out.append(text[i:])
-                        break
-                    out.append(text[i:nl + 1])
-                    i = nl + 1
-                    at_line_start = True
-                    continue
                 if (allow_slash_comment or is_sql) and ch == "/" and i + 1 < n and text[i + 1] == "*":
                     end = text.find("*/", i + 2)
                     if end == -1:
@@ -368,10 +423,11 @@ def _unescape_markdown(text: str) -> str:
                 continue
 
         # Inline / block LaTeX math ($...$ or $$...$$) — preserve verbatim
-        if ch == "$" and (i == 0 or text[i - 1] != "\\"):
+        # Avoid mistaking identifier-embedded $ (e.g. V$SESSION ... V$LOCK) or cross-line prose ($500\n$600) for math
+        if ch == "$" and (i == 0 or (text[i - 1] != "\\" and not text[i - 1].isalnum())):
             delim = "$$" if text[i:i + 2] == "$$" else "$"
             end = text.find(delim, i + len(delim))
-            if end != -1 and (delim == "$$" or "\n" not in text[i:end]):
+            if end != -1 and (delim == "$$" or ("\n" not in text[i:end] and "\\n" not in text[i:end])):
                 out.append(text[i:end + len(delim)])
                 i = end + len(delim)
                 continue

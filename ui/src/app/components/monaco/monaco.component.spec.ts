@@ -1307,5 +1307,55 @@ describe('MonacoComponent - New File Creation', () => {
         win.monaco = origMonaco;
       }
     });
+
+    it('should block reverting and saving truncated AI diff previews to prevent data loss', () => {
+      component.selectedRepoFolder = 'repo-a';
+      component.projectId = 'repo-a';
+      component.selectedFilePath = 'large.sql';
+      const truncatedChange = {
+        id: 'fc-trunc-1',
+        repo: 'repo-a',
+        path: 'large.sql',
+        action: 'modified' as const,
+        before: 'FULL START\n... [truncated for inline diff preview] ...',
+        after: 'MODIFIED START\n... [truncated for inline diff preview] ...',
+        addedLines: 10,
+        removedLines: 5,
+        truncated: true,
+        timestamp: Date.now()
+      };
+
+      // Open dirty tab with full content, then open truncated AI diff -> must NOT overwrite dirty tab
+      const tab = (component as any).ensureTabEntry('repo-a', 'large.sql');
+      tab.content = 'FULL UNSAVED CONTENT';
+      tab.savedContent = 'FULL SAVED CONTENT';
+      tab.isDirty = true;
+      tab.loaded = true;
+
+      component.openAiFileDiff(truncatedChange);
+      expect(tab.content).toBe('FULL UNSAVED CONTENT');
+      expect(tab.isDirty).toBe(true);
+
+      // saveDraft() must refuse to save while viewing a truncated AI diff preview
+      mockRestService.saveGitFile$.calls.reset();
+      (component as any).modifiedModel = { getValue: () => truncatedChange.after, dispose: () => {} };
+      component.saveDraft();
+      expect(mockRestService.saveGitFile$).not.toHaveBeenCalled();
+
+      // revertAiChange() must refuse to overwrite disk with a truncated before snapshot
+      component.revertAiChange(truncatedChange);
+      expect(mockRestService.saveGitFile$).not.toHaveBeenCalled();
+    });
+
+    it('should switch out of migration view when openFile is called', () => {
+      spyOn(component, 'loadFileContent');
+      component.selectedRepoFolder = 'repo-a';
+      component.viewMode = 'migration';
+
+      component.openFile('README.md');
+
+      expect(component.viewMode).toBe('editor');
+      expect(component.selectedFilePath).toBe('README.md');
+    });
   });
 });

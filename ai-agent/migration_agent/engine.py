@@ -351,9 +351,9 @@ class OracleToPostgresAdapter(DialectMigrationAdapter):
             datatype_counts[dt] += 1
             mapped = self.map_datatype(
                 dt,
-                length=col.get("DATA_LENGTH") or col.get("data_length"),
-                precision=col.get("DATA_PRECISION") or col.get("data_precision"),
-                scale=col.get("DATA_SCALE") or col.get("data_scale"),
+                length=col["DATA_LENGTH"] if col.get("DATA_LENGTH") is not None else col.get("data_length"),
+                precision=col["DATA_PRECISION"] if col.get("DATA_PRECISION") is not None else col.get("data_precision"),
+                scale=col["DATA_SCALE"] if col.get("DATA_SCALE") is not None else col.get("data_scale"),
             )
             tbl = col.get("TABLE_NAME") or col.get("table_name") or ""
             if any(k in dt for k in ("CLOB", "BLOB", "LONG", "BFILE", "XMLTYPE")):
@@ -533,22 +533,28 @@ class OracleToPostgresAdapter(DialectMigrationAdapter):
                 continue
             mapped = self.map_datatype(
                 str(col.get("DATA_TYPE") or col.get("data_type") or "VARCHAR2"),
-                length=col.get("DATA_LENGTH") or col.get("data_length"),
-                precision=col.get("DATA_PRECISION") or col.get("data_precision"),
-                scale=col.get("DATA_SCALE") or col.get("data_scale"),
+                length=col["DATA_LENGTH"] if col.get("DATA_LENGTH") is not None else col.get("data_length"),
+                precision=col["DATA_PRECISION"] if col.get("DATA_PRECISION") is not None else col.get("data_precision"),
+                scale=col["DATA_SCALE"] if col.get("DATA_SCALE") is not None else col.get("data_scale"),
             )
             if mapped["note"]:
                 warnings.append(f"{tbl_ident}.{cname}: {mapped['note']}")
 
             nullable = str(col.get("NULLABLE") or col.get("nullable") or "Y").upper()
-            default_raw = col.get("DATA_DEFAULT") or col.get("data_default")
+            default_raw = col.get("DATA_DEFAULT") if col.get("DATA_DEFAULT") is not None else col.get("data_default")
             parts = [f"    {cname} {mapped['target_type']}"]
             if default_raw is not None and str(default_raw).strip():
-                default_pg = str(default_raw).strip()
-                default_pg = re.sub(r"\bSYSDATE\b", "CURRENT_TIMESTAMP", default_pg, flags=re.IGNORECASE)
-                default_pg = re.sub(r"\bSYSTIMESTAMP\b", "CURRENT_TIMESTAMP", default_pg, flags=re.IGNORECASE)
-                default_pg = re.sub(r"\bSYS_GUID\s*\(\s*\)", "gen_random_uuid()", default_pg, flags=re.IGNORECASE)
-                default_pg = re.sub(r"\bUSER\b", "CURRENT_USER", default_pg, flags=re.IGNORECASE)
+                # Rewrite Oracle pseudo-columns/functions only outside single-quoted string literals
+                raw_default = str(default_raw).strip()
+                segments = re.split(r"('(?:''|[^'])*')", raw_default)
+                for idx_seg in range(0, len(segments), 2):
+                    seg = segments[idx_seg]
+                    seg = re.sub(r"\bSYSDATE\b", "CURRENT_TIMESTAMP", seg, flags=re.IGNORECASE)
+                    seg = re.sub(r"\bSYSTIMESTAMP\b", "CURRENT_TIMESTAMP", seg, flags=re.IGNORECASE)
+                    seg = re.sub(r"\bSYS_GUID\s*\(\s*\)", "gen_random_uuid()", seg, flags=re.IGNORECASE)
+                    seg = re.sub(r"\bUSER\b", "CURRENT_USER", seg, flags=re.IGNORECASE)
+                    segments[idx_seg] = seg
+                default_pg = "".join(segments)
                 parts.append(f"DEFAULT {default_pg}")
             if nullable == "N":
                 parts.append("NOT NULL")
@@ -570,6 +576,8 @@ class OracleToPostgresAdapter(DialectMigrationAdapter):
                 col_lines.append(f"    CONSTRAINT {con_name or f'uk_{tbl_ident}'} UNIQUE ({', '.join(cols)})")
             elif ctype in ("R", "FOREIGN KEY") and cols and con.get("ref_table"):
                 ref_tbl = str(con["ref_table"]).lower()
+                if schema_name and "." not in ref_tbl:
+                    ref_tbl = f"{schema_name.lower()}.{ref_tbl}"
                 ref_cols = [str(c).lower() for c in (con.get("ref_columns") or cols)]
                 on_del = str(con.get("delete_rule") or "").upper()
                 del_clause = f" ON DELETE {on_del}" if on_del in ("CASCADE", "SET NULL") else ""

@@ -53,12 +53,17 @@ export class ChatComponent implements OnInit, OnChanges, OnDestroy, AfterViewIni
   private activeSessionId: string = '';
   private activeRepo: string = '';
   private activeBranch: string = '';
+  private activeStreamingMessageId: string | null = null;
   private foregroundStreamSeq: number = 0;
+  private pendingDetachOutcome: { type: 'complete' } | { type: 'error'; error: any } | null = null;
+  private isDestroyed: boolean = false;
 
   private pollInterval: any = null;
   private bgTimerInterval: any = null;
-  private inFlightJobPolls = new Set<string>();
-  private seenBgFileChanges = new Set<string>();
+  private static mountedInstances = new Set<ChatComponent>();
+  private static activeBackgroundPollerOwner: ChatComponent | null = null;
+  private static sharedInFlightJobPolls = new Set<string>();
+  private static sharedSeenBgFileChanges = new Set<string>();
 
   private static activeFullScreenOwner: ChatComponent | null = null;
   private static pendingFullScreenOwner: ChatComponent | null = null;
@@ -158,6 +163,9 @@ export class ChatComponent implements OnInit, OnChanges, OnDestroy, AfterViewIni
 
       const currentUrl = this.router.url || '';
       if (!currentUrl.includes('/workbench')) {
+        if (this.isFullScreen) {
+          this.stateService.toggleChatFullScreen();
+        }
         this.router.navigate(['/workbench'], { queryParams });
       } else {
         this.router.navigate([], {
@@ -339,6 +347,7 @@ export class ChatComponent implements OnInit, OnChanges, OnDestroy, AfterViewIni
         setTimeout(() => this.scrollToBottom(), 50);
       });
 
+    ChatComponent.mountedInstances.add(this);
     this.backgroundJobs$
       .pipe(takeUntil(this.unsubscribe$))
       .subscribe((jobs: BackgroundJobItem[]) => {
@@ -421,6 +430,8 @@ export class ChatComponent implements OnInit, OnChanges, OnDestroy, AfterViewIni
   }
 
   ngOnDestroy(): void {
+    this.isDestroyed = true;
+    ChatComponent.mountedInstances.delete(this);
     if (ChatComponent.pendingFullScreenOwner === this) {
       ChatComponent.pendingFullScreenOwner = null;
     }
@@ -433,10 +444,40 @@ export class ChatComponent implements OnInit, OnChanges, OnDestroy, AfterViewIni
       this.stateService.toggleChatFullScreen(); // Reset global state if destroyed while active
     }
     if (this.ownsActiveForegroundStream) {
+      const orphanedJobId = this.activeJobId;
+      this.foregroundStreamSeq++;
+      if (this.abortController) {
+        this.abortController.abort();
+        this.abortController = null;
+      }
+      if (orphanedJobId && this.isLoading && typeof this.restService.detachAiJob$ === 'function') {
+        this.restService.detachAiJob$(orphanedJobId).subscribe({ error: () => {} });
+        const startedAt = Date.now() - Math.max(0, this.elapsedTime) * 1000;
+        this.stateService.addBackgroundJob({
+          jobId: orphanedJobId,
+          sessionId: this.activeSessionId || this.stateService.getSessionId(),
+          promptPreview: this.activePromptPreview || 'Background task',
+          repo: this.activeRepo || undefined,
+          branch: this.activeBranch || undefined,
+          startedAt,
+          elapsedSeconds: this.elapsedTime,
+          status: 'running',
+          currentStatus: this.currentStatus || 'Running in background...',
+          fullText: '',
+          error: null,
+          insertedToChat: false
+        });
+      }
+      this.isLoading = false;
+      this.activeJobId = null;
+      this.isDetachingToBackground = false;
+      this.currentStatus = null;
+      this.activeStreamingMessageId = null;
       this.ownsActiveForegroundStream = false;
       if (typeof this.stateService.clearActiveChatController === 'function') {
         this.stateService.clearActiveChatController(this.streamController);
       }
+      this.syncForegroundProgress();
     }
     if (this.overlayRef) {
       this.overlayRef.dispose();
@@ -445,7 +486,17 @@ export class ChatComponent implements OnInit, OnChanges, OnDestroy, AfterViewIni
     this.unsubscribe$.next();
     this.unsubscribe$.complete();
     this.stopTimer();
+    const wasPollerOwner = ChatComponent.activeBackgroundPollerOwner === this;
     this.stopBackgroundPolling();
+    if (wasPollerOwner) {
+      const hasRunning = this.stateService.getBackgroundJobs().some(j => j.status === 'running');
+      if (hasRunning) {
+        const nextOwner = ChatComponent.mountedInstances.values().next().value as ChatComponent | undefined;
+        if (nextOwner && !nextOwner.isDestroyed) {
+          nextOwner.ensureBackgroundPollerRunning();
+        }
+      }
+    }
   }
 
   private startTimer(initialElapsedSeconds: number = 0) {
@@ -511,6 +562,9 @@ export class ChatComponent implements OnInit, OnChanges, OnDestroy, AfterViewIni
 
   openRepoInWorkbench(): void {
     if (!this.currentRepo) return;
+    if (this.isFullScreen) {
+      this.stateService.toggleChatFullScreen();
+    }
     const queryParams: any = {
       projectId: this.currentRepo
     };
@@ -563,8 +617,10 @@ export class ChatComponent implements OnInit, OnChanges, OnDestroy, AfterViewIni
     this.startTimer();
     this.abortController = new AbortController();
 
-    // Create initial agent message placeholder
-    this.stateService.addMessage({ user: 'Visulate', text: '' });
+    // Create initial agent message placeholder and track its stable ID
+    this.pendingDetachOutcome = null;
+    const msgId = this.stateService.addMessage({ user: 'Visulate', text: '' });
+    this.activeStreamingMessageId = typeof msgId === 'string' ? msgId : null;
 
     // Prepare lightweight context
     const context = {
@@ -604,10 +660,37 @@ export class ChatComponent implements OnInit, OnChanges, OnDestroy, AfterViewIni
       this.agent,
       (chunk) => {
         this.zone.run(() => {
-          if (streamSeq !== this.foregroundStreamSeq || this.isDetachingToBackground) {
+          if (streamSeq !== this.foregroundStreamSeq || this.isDestroyed) {
+            return;
+          }
+          if (this.isDetachingToBackground) {
             return;
           }
           this.chunkBuffer += chunk;
+
+          const updateStreamMsg = (text: string) => {
+            if (this.activeStreamingMessageId && typeof this.stateService.updateMessageById === 'function') {
+              this.stateService.updateMessageById(this.activeStreamingMessageId, text);
+            } else {
+              this.stateService.updateLastMessage(text);
+            }
+          };
+          const getStreamMsgText = (): string => {
+            if (this.activeStreamingMessageId && typeof this.stateService.getMessageById === 'function') {
+              const target = this.stateService.getMessageById(this.activeStreamingMessageId);
+              if (target) return target.text || '';
+            }
+            const currentHistory = this.stateService.getChatHistory();
+            const lastMsg = currentHistory[currentHistory.length - 1];
+            return lastMsg?.text || '';
+          };
+          const appendStreamFileChange = (change: AiFileChange) => {
+            if (this.activeStreamingMessageId && typeof this.stateService.appendFileChangeToMessage === 'function') {
+              this.stateService.appendFileChangeToMessage(this.activeStreamingMessageId, change);
+            } else {
+              this.stateService.appendFileChangeToLastMessage(change);
+            }
+          };
 
           // Process full lines from the buffer
           if (this.chunkBuffer.includes('\n')) {
@@ -641,7 +724,7 @@ export class ChatComponent implements OnInit, OnChanges, OnDestroy, AfterViewIni
                 try {
                   const parsed: AiFileChange = JSON.parse(rawJson);
                   if (parsed && parsed.path) {
-                    this.stateService.appendFileChangeToLastMessage(parsed);
+                    appendStreamFileChange(parsed);
                     this.stateService.notifyAiFileChanged(parsed);
                   }
                 } catch (parseErr) {
@@ -652,20 +735,24 @@ export class ChatComponent implements OnInit, OnChanges, OnDestroy, AfterViewIni
                 this.syncForegroundProgress();
               } else if (line.includes('▌ERROR:')) {
                 const errorMsg = line.replace(/▌ERROR:\s*/g, '').trim();
-                this.stateService.updateLastMessage("Error: " + errorMsg);
+                updateStreamMsg('Error: ' + errorMsg);
                 this.isLoading = false;
+                this.ownsActiveForegroundStream = false;
+                if (typeof this.stateService.clearActiveChatController === 'function') {
+                  this.stateService.clearActiveChatController(this.streamController);
+                }
+                this.activeJobId = null;
+                this.activeStreamingMessageId = null;
+                this.currentStatus = null;
+                this.stopTimer();
                 this.syncForegroundProgress();
               } else {
-                const currentHistory = this.stateService.getChatHistory();
-                const lastMsg = currentHistory[currentHistory.length - 1];
-                this.stateService.updateLastMessage(lastMsg.text + line + '\n');
+                updateStreamMsg(getStreamMsgText() + line + '\n');
               }
             }
           } else if (!this.chunkBuffer.includes('▌')) {
             if (this.chunkBuffer.length > 50 && !this.chunkBuffer.startsWith('▌')) {
-              const currentHistory = this.stateService.getChatHistory();
-              const lastMsg = currentHistory[currentHistory.length - 1];
-              this.stateService.updateLastMessage(lastMsg.text + this.chunkBuffer);
+              updateStreamMsg(getStreamMsgText() + this.chunkBuffer);
               this.chunkBuffer = '';
             }
           }
@@ -674,81 +761,45 @@ export class ChatComponent implements OnInit, OnChanges, OnDestroy, AfterViewIni
       },
       () => {
         this.zone.run(() => {
-          if (streamSeq !== this.foregroundStreamSeq || this.isDetachingToBackground) {
+          if (streamSeq !== this.foregroundStreamSeq || this.isDestroyed) {
             return;
           }
-          // Flush remaining buffer
-          if (this.chunkBuffer && this.chunkBuffer.includes('▌AUTO_BACKGROUND:')) {
-            const rawJson = this.chunkBuffer.split('▌AUTO_BACKGROUND:').slice(1).join('▌AUTO_BACKGROUND:').trim();
-            let parsed: any = {};
-            try {
-              parsed = JSON.parse(rawJson);
-            } catch (_) {}
-            const targetJobId = parsed?.jobId || this.activeJobId;
-            if (targetJobId) {
-              this.promoteForegroundJobToTray(
-                targetJobId,
-                {
-                  status: 'running',
-                  currentStatus: this.currentStatus || 'Running in background...',
-                  elapsedSeconds: typeof parsed?.elapsedSeconds === 'number' ? parsed.elapsedSeconds : this.elapsedTime
-                },
-                false,
-                true
-              );
-              return;
-            }
-          } else if (this.chunkBuffer && this.chunkBuffer.includes('▌FILE_CHANGE:')) {
-            const rawJson = this.chunkBuffer.split('▌FILE_CHANGE:').slice(1).join('▌FILE_CHANGE:').trim();
-            try {
-              const parsed: AiFileChange = JSON.parse(rawJson);
-              if (parsed && parsed.path) {
-                this.stateService.appendFileChangeToLastMessage(parsed);
-                this.stateService.notifyAiFileChanged(parsed);
-              }
-            } catch (_) {}
-          } else if (this.chunkBuffer && !this.chunkBuffer.includes('▌STATUS:')) {
-            const currentHistory = this.stateService.getChatHistory();
-            const lastMsg = currentHistory[currentHistory.length - 1];
-            this.stateService.updateLastMessage(lastMsg.text + this.chunkBuffer);
+          if (this.isDetachingToBackground) {
+            this.pendingDetachOutcome = { type: 'complete' };
+            return;
           }
-          this.isLoading = false;
-          this.ownsActiveForegroundStream = false;
-          if (typeof this.stateService.clearActiveChatController === 'function') {
-            this.stateService.clearActiveChatController(this.streamController);
-          }
-          this.activeJobId = null;
-          this.stopTimer();
-          this.currentStatus = null;
-          this.chunkBuffer = '';
-          this.abortController = null;
-          this.syncForegroundProgress();
-          this.detectViewChanges();
+          this.finalizeForegroundStream();
         });
       },
       (error) => {
         this.zone.run(() => {
-          if (streamSeq !== this.foregroundStreamSeq || this.isDetachingToBackground) {
+          if (streamSeq !== this.foregroundStreamSeq || this.isDestroyed) {
+            return;
+          }
+          if (this.isDetachingToBackground) {
+            this.pendingDetachOutcome = { type: 'error', error };
             return;
           }
           // Auto-recover into Background Tasks tray if the stream dropped mid-flight while a job ID is active
           if (error?.name !== 'AbortError' && this.activeJobId && typeof this.restService.getAiJobStatus$ === 'function') {
             const recoverJobId = this.activeJobId;
-            this.restService.getAiJobStatus$(recoverJobId).subscribe({
-              next: (jobRes) => {
-                if (streamSeq !== this.foregroundStreamSeq) return;
-                if (jobRes && (jobRes.status === 'running' || jobRes.status === 'completed')) {
-                  this.promoteForegroundJobToTray(recoverJobId, jobRes, true);
-                  return;
-                }
-                this.handleStreamFailure(error);
-              },
-              error: () => {
-                if (streamSeq === this.foregroundStreamSeq) {
+            this.restService.getAiJobStatus$(recoverJobId)
+              .pipe(takeUntil(this.unsubscribe$))
+              .subscribe({
+                next: (jobRes) => {
+                  if (streamSeq !== this.foregroundStreamSeq || this.isDestroyed) return;
+                  if (jobRes && (jobRes.status === 'running' || jobRes.status === 'completed')) {
+                    this.promoteForegroundJobToTray(recoverJobId, jobRes, true);
+                    return;
+                  }
                   this.handleStreamFailure(error);
+                },
+                error: () => {
+                  if (streamSeq === this.foregroundStreamSeq && !this.isDestroyed) {
+                    this.handleStreamFailure(error);
+                  }
                 }
-              }
-            });
+              });
             return;
           }
           this.handleStreamFailure(error);
@@ -792,6 +843,8 @@ export class ChatComponent implements OnInit, OnChanges, OnDestroy, AfterViewIni
     }
     this.isLoading = false;
     this.ownsActiveForegroundStream = false;
+    this.activeStreamingMessageId = null;
+    this.pendingDetachOutcome = null;
     if (typeof this.stateService.clearActiveChatController === 'function') {
       this.stateService.clearActiveChatController(this.streamController);
     }
@@ -814,6 +867,7 @@ export class ChatComponent implements OnInit, OnChanges, OnDestroy, AfterViewIni
         ? initialRes.status
         : 'running';
 
+    const initialChanges: AiFileChange[] = Array.isArray(initialRes?.fileChanges) ? initialRes.fileChanges : [];
     const jobItem: BackgroundJobItem = {
       jobId,
       sessionId: this.activeSessionId || this.stateService.getSessionId(),
@@ -826,23 +880,47 @@ export class ChatComponent implements OnInit, OnChanges, OnDestroy, AfterViewIni
       currentStatus: initialRes?.currentStatus || (statusVal === 'completed' ? 'Completed' : 'Running in background...'),
       fullText: typeof initialRes?.fullText === 'string' ? initialRes.fullText : '',
       error: initialRes?.error || null,
+      fileChanges: initialChanges.length > 0 ? initialChanges : undefined,
       insertedToChat: false
     };
 
+    for (const fc of initialChanges) {
+      if (!fc || !fc.path) continue;
+      const sig = `${jobId}::${fc.repo}::${fc.path}::${fc.timestamp}`;
+      if (!ChatComponent.sharedSeenBgFileChanges.has(sig)) {
+        ChatComponent.sharedSeenBgFileChanges.add(sig);
+        this.stateService.notifyAiFileChanged(fc);
+      }
+    }
+
     // Update the placeholder Visulate bubble so the foreground conversation stays coherent
-    const history = this.stateService.getChatHistory();
-    if (history.length > 0 && history[history.length - 1].user === 'Visulate') {
-      const existingText = (history[history.length - 1].text || '').trim();
+    const targetPlaceholder = (this.activeStreamingMessageId && typeof this.stateService.getMessageById === 'function')
+      ? this.stateService.getMessageById(this.activeStreamingMessageId)
+      : (() => {
+          const history = this.stateService.getChatHistory();
+          return history.length > 0 && history[history.length - 1].user === 'Visulate'
+            ? history[history.length - 1]
+            : null;
+        })();
+    if (targetPlaceholder) {
+      const existingText = (targetPlaceholder.text || '').trim();
       const note = wasAutoRecovered
         ? '*Connection interrupted — task moved to Background Tasks above. You can continue chatting below.*'
         : wasAutoBackgrounded
           ? '*Long-running task automatically moved to Background Tasks above to prevent server timeout — still running in the background while you continue chatting below.*'
           : '*Moved to Background Tasks above — you can continue chatting below while this completes.*';
-      this.stateService.updateLastMessage(existingText ? `${existingText}\n\n---\n${note}` : note);
+      const updatedNote = existingText ? `${existingText}\n\n---\n${note}` : note;
+      if (this.activeStreamingMessageId && typeof this.stateService.updateMessageById === 'function') {
+        this.stateService.updateMessageById(this.activeStreamingMessageId, updatedNote);
+      } else {
+        this.stateService.updateLastMessage(updatedNote);
+      }
     }
 
     // Advance stream sequence & abort foreground HTTP connection cleanly
     this.foregroundStreamSeq++;
+    this.activeStreamingMessageId = null;
+    this.pendingDetachOutcome = null;
     if (this.abortController) {
       this.abortController.abort();
       this.abortController = null;
@@ -855,6 +933,8 @@ export class ChatComponent implements OnInit, OnChanges, OnDestroy, AfterViewIni
     // Unlock foreground input immediately
     this.isLoading = false;
     this.ownsActiveForegroundStream = false;
+    this.activeStreamingMessageId = null;
+    this.pendingDetachOutcome = null;
     if (typeof this.stateService.clearActiveChatController === 'function') {
       this.stateService.clearActiveChatController(this.streamController);
     }
@@ -885,6 +965,83 @@ export class ChatComponent implements OnInit, OnChanges, OnDestroy, AfterViewIni
     );
   }
 
+  private finalizeForegroundStream(): void {
+    const updateStreamMsg = (text: string) => {
+      if (this.activeStreamingMessageId && typeof this.stateService.updateMessageById === 'function') {
+        this.stateService.updateMessageById(this.activeStreamingMessageId, text);
+      } else {
+        this.stateService.updateLastMessage(text);
+      }
+    };
+    const getStreamMsgText = (): string => {
+      if (this.activeStreamingMessageId && typeof this.stateService.getMessageById === 'function') {
+        const target = this.stateService.getMessageById(this.activeStreamingMessageId);
+        if (target) return target.text || '';
+      }
+      const currentHistory = this.stateService.getChatHistory();
+      const lastMsg = currentHistory[currentHistory.length - 1];
+      return lastMsg?.text || '';
+    };
+    const appendStreamFileChange = (change: AiFileChange) => {
+      if (this.activeStreamingMessageId && typeof this.stateService.appendFileChangeToMessage === 'function') {
+        this.stateService.appendFileChangeToMessage(this.activeStreamingMessageId, change);
+      } else {
+        this.stateService.appendFileChangeToLastMessage(change);
+      }
+    };
+
+    // Flush remaining buffer
+    if (this.chunkBuffer && this.chunkBuffer.includes('▌AUTO_BACKGROUND:')) {
+      const rawJson = this.chunkBuffer.split('▌AUTO_BACKGROUND:').slice(1).join('▌AUTO_BACKGROUND:').trim();
+      let parsed: any = {};
+      try {
+        parsed = JSON.parse(rawJson);
+      } catch (_) {}
+      const targetJobId = parsed?.jobId || this.activeJobId;
+      if (targetJobId) {
+        this.promoteForegroundJobToTray(
+          targetJobId,
+          {
+            status: 'running',
+            currentStatus: this.currentStatus || 'Running in background...',
+            elapsedSeconds: typeof parsed?.elapsedSeconds === 'number' ? parsed.elapsedSeconds : this.elapsedTime
+          },
+          false,
+          true
+        );
+        return;
+      }
+    } else if (this.chunkBuffer && this.chunkBuffer.includes('▌FILE_CHANGE:')) {
+      const rawJson = this.chunkBuffer.split('▌FILE_CHANGE:').slice(1).join('▌FILE_CHANGE:').trim();
+      try {
+        const parsed: AiFileChange = JSON.parse(rawJson);
+        if (parsed && parsed.path) {
+          appendStreamFileChange(parsed);
+          this.stateService.notifyAiFileChanged(parsed);
+        }
+      } catch (_) {}
+    } else if (this.chunkBuffer && this.chunkBuffer.includes('▌ERROR:')) {
+      const errorMsg = this.chunkBuffer.replace(/▌ERROR:\s*/g, '').trim();
+      updateStreamMsg('Error: ' + errorMsg);
+    } else if (this.chunkBuffer && !this.chunkBuffer.includes('▌STATUS:')) {
+      updateStreamMsg(getStreamMsgText() + this.chunkBuffer);
+    }
+    this.isLoading = false;
+    this.ownsActiveForegroundStream = false;
+    if (typeof this.stateService.clearActiveChatController === 'function') {
+      this.stateService.clearActiveChatController(this.streamController);
+    }
+    this.activeJobId = null;
+    this.activeStreamingMessageId = null;
+    this.pendingDetachOutcome = null;
+    this.stopTimer();
+    this.currentStatus = null;
+    this.chunkBuffer = '';
+    this.abortController = null;
+    this.syncForegroundProgress();
+    this.detectViewChanges();
+  }
+
   moveToBackground(isAuto: boolean = false): void {
     if (!this.ownsActiveForegroundStream && this.isLoading) {
       if (typeof this.stateService.moveActiveChatToBackground === 'function') {
@@ -901,6 +1058,7 @@ export class ChatComponent implements OnInit, OnChanges, OnDestroy, AfterViewIni
     const jobId = this.activeJobId;
     const streamSeq = this.foregroundStreamSeq;
     const previousStatus = this.currentStatus;
+    this.pendingDetachOutcome = null;
     this.isDetachingToBackground = true;
     this.currentStatus = isAuto
       ? 'Automatically moving long-running task to background...'
@@ -908,32 +1066,57 @@ export class ChatComponent implements OnInit, OnChanges, OnDestroy, AfterViewIni
     this.syncForegroundProgress();
     this.detectViewChanges();
 
-    this.restService.detachAiJob$(jobId).subscribe({
-      next: () => {
-        if (streamSeq !== this.foregroundStreamSeq) return;
-        this.promoteForegroundJobToTray(jobId, {
-          status: 'running',
-          currentStatus: previousStatus || 'Running in background...'
-        }, false, isAuto);
-      },
-      error: (err) => {
-        if (streamSeq !== this.foregroundStreamSeq) return;
-        this.isDetachingToBackground = false;
-        this.currentStatus = previousStatus;
-        this.syncForegroundProgress();
-        this.snackBar.open(
-          `Could not detach to background: ${err?.error?.error || err?.message || 'Unknown error'}`,
-          'Dismiss',
-          { duration: 4000 }
-        );
-        this.detectViewChanges();
-      }
-    });
+    this.restService.detachAiJob$(jobId)
+      .pipe(takeUntil(this.unsubscribe$))
+      .subscribe({
+        next: () => {
+          if (streamSeq !== this.foregroundStreamSeq || this.isDestroyed) return;
+          this.promoteForegroundJobToTray(jobId, {
+            status: 'running',
+            currentStatus: previousStatus || 'Running in background...'
+          }, false, isAuto);
+        },
+        error: (err) => {
+          if (streamSeq !== this.foregroundStreamSeq || this.isDestroyed) return;
+          this.isDetachingToBackground = false;
+          this.currentStatus = previousStatus;
+          const pending = this.pendingDetachOutcome;
+          this.pendingDetachOutcome = null;
+          if (pending?.type === 'complete') {
+            this.finalizeForegroundStream();
+            return;
+          }
+          if (pending?.type === 'error') {
+            this.handleStreamFailure(pending.error);
+            return;
+          }
+          this.syncForegroundProgress();
+          this.snackBar.open(
+            `Could not detach to background: ${err?.error?.error || err?.message || 'Unknown error'}`,
+            'Dismiss',
+            { duration: 4000 }
+          );
+          this.detectViewChanges();
+        }
+      });
   }
 
   private ensureBackgroundPollerRunning(): void {
+    if (this.isDestroyed) return;
+    // Enforce a single app-wide poller owner across all mounted ChatComponent instances
+    if (ChatComponent.activeBackgroundPollerOwner && ChatComponent.activeBackgroundPollerOwner !== this) {
+      if (!ChatComponent.activeBackgroundPollerOwner.isDestroyed) {
+        return;
+      }
+    }
+    ChatComponent.activeBackgroundPollerOwner = this;
+
     if (!this.bgTimerInterval) {
       this.bgTimerInterval = setInterval(() => {
+        if (this.isDestroyed) {
+          this.stopBackgroundPolling();
+          return;
+        }
         const jobs = this.stateService.getBackgroundJobs();
         let anyRunning = false;
         for (const job of jobs) {
@@ -951,6 +1134,10 @@ export class ChatComponent implements OnInit, OnChanges, OnDestroy, AfterViewIni
 
     if (!this.pollInterval) {
       const pollAllRunning = () => {
+        if (this.isDestroyed) {
+          this.stopBackgroundPolling();
+          return;
+        }
         if (typeof this.restService.getAiJobStatus$ !== 'function') return;
         const runningJobs = this.stateService.getBackgroundJobs().filter(j => j.status === 'running');
         if (runningJobs.length === 0) {
@@ -958,26 +1145,28 @@ export class ChatComponent implements OnInit, OnChanges, OnDestroy, AfterViewIni
           return;
         }
         for (const job of runningJobs) {
-          if (this.inFlightJobPolls.has(job.jobId)) continue;
-          this.inFlightJobPolls.add(job.jobId);
-          this.restService.getAiJobStatus$(job.jobId).subscribe({
-            next: (res) => {
-              this.inFlightJobPolls.delete(job.jobId);
-              this.applyBackgroundJobPollUpdate(job.jobId, res);
-            },
-            error: (err) => {
-              this.inFlightJobPolls.delete(job.jobId);
-              if (err?.status === 404 || err?.status === 403) {
-                this.stateService.updateBackgroundJob(job.jobId, {
-                  status: 'failed',
-                  currentStatus: err?.status === 403 ? 'Access denied' : 'Job expired',
-                  error: err?.status === 403
-                    ? 'Not authorized to access this background job.'
-                    : 'Background job is no longer available on the server.'
-                });
+          if (ChatComponent.sharedInFlightJobPolls.has(job.jobId)) continue;
+          ChatComponent.sharedInFlightJobPolls.add(job.jobId);
+          this.restService.getAiJobStatus$(job.jobId)
+            .pipe(takeUntil(this.unsubscribe$))
+            .subscribe({
+              next: (res) => {
+                ChatComponent.sharedInFlightJobPolls.delete(job.jobId);
+                this.applyBackgroundJobPollUpdate(job.jobId, res);
+              },
+              error: (err) => {
+                ChatComponent.sharedInFlightJobPolls.delete(job.jobId);
+                if (err?.status === 404 || err?.status === 403) {
+                  this.stateService.updateBackgroundJob(job.jobId, {
+                    status: 'failed',
+                    currentStatus: err?.status === 403 ? 'Access denied' : 'Job expired',
+                    error: err?.status === 403
+                      ? 'Not authorized to access this background job.'
+                      : 'Background job is no longer available on the server.'
+                  });
+                }
               }
-            }
-          });
+            });
         }
       };
       pollAllRunning();
@@ -1000,8 +1189,8 @@ export class ChatComponent implements OnInit, OnChanges, OnDestroy, AfterViewIni
     for (const fc of incomingChanges) {
       if (!fc || !fc.path) continue;
       const sig = `${jobId}::${fc.repo}::${fc.path}::${fc.timestamp}`;
-      if (!this.seenBgFileChanges.has(sig)) {
-        this.seenBgFileChanges.add(sig);
+      if (!ChatComponent.sharedSeenBgFileChanges.has(sig)) {
+        ChatComponent.sharedSeenBgFileChanges.add(sig);
         this.stateService.notifyAiFileChanged(fc);
       }
     }
@@ -1043,9 +1232,11 @@ export class ChatComponent implements OnInit, OnChanges, OnDestroy, AfterViewIni
       'Insert in Chat',
       { duration: 8000 }
     );
-    ref.onAction().subscribe(() => {
-      this.insertBackgroundJobResult(job.jobId);
-    });
+    ref.onAction()
+      .pipe(takeUntil(this.unsubscribe$))
+      .subscribe(() => {
+        this.insertBackgroundJobResult(job.jobId);
+      });
   }
 
   public insertBackgroundJobResult(jobId: string): void {
@@ -1158,7 +1349,10 @@ export class ChatComponent implements OnInit, OnChanges, OnDestroy, AfterViewIni
       clearInterval(this.bgTimerInterval);
       this.bgTimerInterval = null;
     }
-    this.inFlightJobPolls.clear();
+    if (ChatComponent.activeBackgroundPollerOwner === this) {
+      ChatComponent.activeBackgroundPollerOwner = null;
+      ChatComponent.sharedInFlightJobPolls.clear();
+    }
   }
 
   newChat(): void {
@@ -1193,6 +1387,8 @@ export class ChatComponent implements OnInit, OnChanges, OnDestroy, AfterViewIni
     }
     this.isLoading = false;
     this.ownsActiveForegroundStream = false;
+    this.activeStreamingMessageId = null;
+    this.pendingDetachOutcome = null;
     if (typeof this.stateService.clearActiveChatController === 'function') {
       this.stateService.clearActiveChatController(this.streamController);
     }

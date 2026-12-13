@@ -66,7 +66,16 @@ export class MainNavComponent implements OnInit, OnDestroy {
     combineLatest([
       this.route.paramMap,
       this.route.queryParamMap,
-      this.state.endpoints$.pipe(filter(e => e.databases.length > 0 || !!e.errorMessage), distinctUntilChanged())
+      this.state.endpoints$.pipe(
+        filter(e => e.databases.length > 0 || !!e.errorMessage),
+        distinctUntilChanged((a, b) =>
+          a === b || (
+            a.errorMessage === b.errorMessage &&
+            a.databases.length === b.databases.length &&
+            a.databases.every((db, i) => db.endpoint === b.databases[i]?.endpoint)
+          )
+        )
+      )
     ]).pipe(takeUntil(this.unsubscribe$))
       .subscribe(([params, queryParams, endpoints]) => {
         const context = this.state.getCurrentContext();

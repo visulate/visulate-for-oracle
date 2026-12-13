@@ -467,9 +467,16 @@ export class DbContentComponent implements OnInit, OnDestroy {
    * database/schema/object page (bypassing both browser and API server caches) without reloading
    * the browser window or disturbing AI chat history / session context.
    */
+  private isDestroyed = false;
+
   public refreshCurrentDatabaseView(): void {
     const context = this.currentContext || this.state.getCurrentContext();
     const filter = (context && context.filter) ? context.filter : '*';
+    const contextKey = (c: any) =>
+      `${c?.endpoint || ''}|${c?.owner || ''}|${c?.objectType || ''}|${c?.objectName || ''}`;
+    const startKey = contextKey(context);
+    const isStillCurrent = () =>
+      !this.isDestroyed && contextKey(this.currentContext || this.state.getCurrentContext()) === startKey;
 
     if (typeof this.restService.clearDatabaseCache === 'function') {
       this.restService.clearDatabaseCache();
@@ -486,6 +493,9 @@ export class DbContentComponent implements OnInit, OnDestroy {
       if (pending === 0) {
         if (typeof this.state.setRefreshingDatabase === 'function') {
           this.state.setRefreshingDatabase(false);
+        }
+        if (this.isDestroyed) {
+          return;
         }
         if (this.snackBar) {
           this.snackBar.open(
@@ -506,6 +516,7 @@ export class DbContentComponent implements OnInit, OnDestroy {
       .pipe(takeUntil(this.unsubscribe$), finalize(markDone))
       .subscribe({
         next: (endpoints) => {
+          if (this.isDestroyed) return;
           if (endpoints.databases.length > 0) {
             endpoints.setErrorMessage(null);
           } else {
@@ -515,6 +526,7 @@ export class DbContentComponent implements OnInit, OnDestroy {
           this.state.saveEndpoints(endpoints);
         },
         error: (error) => {
+          if (this.isDestroyed) return;
           hadError = true;
           const endpoints = new EndpointListModel();
           endpoints.setErrorMessage('Failed to connect to API server: ' + error.message);
@@ -531,6 +543,7 @@ export class DbContentComponent implements OnInit, OnDestroy {
           .pipe(takeUntil(this.unsubscribe$), finalize(markDone))
           .subscribe({
             next: (result) => {
+              if (!isStillCurrent()) return;
               context.objectList = result;
               this.state.setCurrentContext(context);
             },
@@ -546,7 +559,7 @@ export class DbContentComponent implements OnInit, OnDestroy {
         this.restService.getDatabaseProperties$(context.endpoint, true)
           .pipe(takeUntil(this.unsubscribe$), finalize(markDone))
           .subscribe({
-            next: (result) => { this.processObject(result); },
+            next: (result) => { if (isStillCurrent()) this.processObject(result); },
             error: () => { hadError = true; }
           });
       } else if (context.owner && !context.objectName) {
@@ -554,7 +567,7 @@ export class DbContentComponent implements OnInit, OnDestroy {
         this.restService.getSchemaProperties$(context.endpoint, context.owner, filter, true)
           .pipe(takeUntil(this.unsubscribe$), finalize(markDone))
           .subscribe({
-            next: (result) => { this.processObject(result); },
+            next: (result) => { if (isStillCurrent()) this.processObject(result); },
             error: () => { hadError = true; }
           });
       } else if (context.owner && context.objectType && context.objectName) {
@@ -563,7 +576,7 @@ export class DbContentComponent implements OnInit, OnDestroy {
         this.restService.getObjectDetails$(context.endpoint, context.owner, context.objectType, context.objectName, true)
           .pipe(takeUntil(this.unsubscribe$), finalize(markDone))
           .subscribe({
-            next: (result) => { this.processObject(result); },
+            next: (result) => { if (isStillCurrent()) this.processObject(result); },
             error: () => { hadError = true; }
           });
         this.loadRelatedCodeFiles(context.endpoint, context.objectName);
@@ -574,6 +587,7 @@ export class DbContentComponent implements OnInit, OnDestroy {
   }
 
   ngOnDestroy() {
+    this.isDestroyed = true;
     clearTimeout(this.copiedTimeout);
     this.mobileQuery.removeEventListener('change', this._mobileQueryListener);
     this.unsubscribe$.next();

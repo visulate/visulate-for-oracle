@@ -399,7 +399,7 @@ export class StateService {
     localStorage.setItem('objectHistory', JSON.stringify(history));
   }
 
-  private chatHistory = new BehaviorSubject<{ user: string, text: string, type?: string, attachments?: { name: string, content: string, size: number }[], fileChanges?: AiFileChange[] }[]>([]);
+  private chatHistory = new BehaviorSubject<{ id?: string, user: string, text: string, type?: string, attachments?: { name: string, content: string, size: number }[], fileChanges?: AiFileChange[] }[]>([]);
   chatHistory$ = this.chatHistory.asObservable();
 
   private chatDraft: string = '';
@@ -428,9 +428,20 @@ export class StateService {
     if (!change || !change.path) return;
     const key = `${change.repo || ''}::${change.path}`;
     const prev = this.latestAiFileChanges.get(key);
-    const merged: AiFileChange = prev && prev.timestamp === change.timestamp
-      ? change
-      : change;
+    let merged: AiFileChange = change;
+    if (prev) {
+      if (prev.action === 'created' && change.action === 'deleted') {
+        this.latestAiFileChanges.delete(key);
+        this.aiFileChangedSubject.next(change);
+        return;
+      }
+      merged = {
+        ...change,
+        action: (prev.action === 'modified' && change.action === 'deleted') ? 'deleted' : prev.action === 'created' ? 'created' : change.action,
+        before: prev.before,
+        truncated: Boolean(prev.truncated || change.truncated)
+      };
+    }
     this.latestAiFileChanges.set(key, merged);
     this.aiFileChangedSubject.next(merged);
   }
@@ -492,9 +503,61 @@ export class StateService {
     this.uploadedFiles.next([]);
   }
 
-  addMessage(message: { user: string, text: string, type?: string, attachments?: { name: string, content: string, size: number }[], fileChanges?: AiFileChange[] }) {
+  private chatMessageSeq = 0;
+
+  addMessage(message: { id?: string, user: string, text: string, type?: string, attachments?: { name: string, content: string, size: number }[], fileChanges?: AiFileChange[] }): string {
+    const id = message.id || `msg_${++this.chatMessageSeq}_${Date.now()}`;
     const current = this.chatHistory.getValue();
-    this.chatHistory.next([...current, message]);
+    this.chatHistory.next([...current, { ...message, id }]);
+    return id;
+  }
+
+  getMessageById(id: string | null | undefined): any {
+    if (!id) return null;
+    const current = this.chatHistory.getValue();
+    return current.find((m: any) => m.id === id) || null;
+  }
+
+  updateMessageById(id: string | null | undefined, text: string) {
+    if (!id) {
+      this.updateLastMessage(text);
+      return;
+    }
+    const current = this.chatHistory.getValue();
+    const idx = current.findIndex((m: any) => m.id === id);
+    if (idx === -1) return;
+    const newHistory = [...current];
+    newHistory[idx] = { ...newHistory[idx], text };
+    this.chatHistory.next(newHistory);
+  }
+
+  appendFileChangeToMessage(id: string | null | undefined, change: AiFileChange) {
+    if (!change || !change.path) return;
+    if (!id) {
+      this.appendFileChangeToLastMessage(change);
+      return;
+    }
+    const current = this.chatHistory.getValue();
+    const idx = current.findIndex((m: any) => m.id === id);
+    if (idx === -1) return;
+    const newHistory = [...current];
+    const target = newHistory[idx];
+    const existingList = [...(target.fileChanges || [])];
+    const fcIdx = existingList.findIndex(fc => fc.repo === change.repo && fc.path === change.path);
+    if (fcIdx >= 0) {
+      existingList[fcIdx] = {
+        ...existingList[fcIdx],
+        after: change.after,
+        addedLines: change.addedLines,
+        removedLines: change.removedLines,
+        truncated: Boolean(existingList[fcIdx].truncated || change.truncated),
+        timestamp: change.timestamp
+      };
+    } else {
+      existingList.push(change);
+    }
+    newHistory[idx] = { ...target, fileChanges: existingList };
+    this.chatHistory.next(newHistory);
   }
 
   updateLastMessage(text: string) {

@@ -14,6 +14,7 @@ from common.config import get_ai_model, resolve_repo_path
 from common.context import progress_callback_var, ui_context_var
 from common.file_changes import write_text_tracked
 from common.repo_tools import (
+    _safe_repo_target,
     get_repo_status,
     get_repo_diff,
     list_repo_files,
@@ -117,19 +118,10 @@ async def save_source_files(
             if not filename or content is None:
                 continue
 
-            # Sanitize & prevent path traversal or .git writes
-            rel_path = str(filename).replace("\\", "/").lstrip("/")
-            parts = [p for p in rel_path.split("/") if p]
-            if not parts or ".." in parts or ".git" in parts:
-                logger.warning(f"Prevented unsafe path for filename: {filename}")
-                continue
-            rel_clean = "/".join(parts)
-            output_path = os.path.abspath(os.path.join(real_repo_dir, *parts))
-            if os.path.commonpath([real_repo_dir, output_path]) != real_repo_dir or output_path == real_repo_dir:
-                logger.warning(f"Prevented path traversal attempt for filename: {filename}")
-                continue
-            if os.path.islink(output_path):
-                logger.warning(f"Refusing to overwrite symlink: {filename}")
+            try:
+                rel_clean, output_path = _safe_repo_target(real_repo_dir, filename)
+            except ValueError as verr:
+                logger.warning(f"Prevented unsafe path for filename '{filename}': {verr}")
                 continue
 
             write_text_tracked(output_path, content, repo=project_id, rel_path=rel_clean)

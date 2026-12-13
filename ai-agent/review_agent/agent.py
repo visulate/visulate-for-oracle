@@ -8,6 +8,7 @@ identify architectural/design inconsistencies and security vulnerabilities, and
 recommend concrete fixes.
 """
 
+import asyncio
 import json
 import logging
 import os
@@ -63,7 +64,7 @@ async def get_branch_review_context(repo: str = "", base_branch: str = "") -> st
     try:
         repo_name, repo_dir = _resolve_active_repo(repo)
         report_progress(f"Inspecting Git branch changes and running security/consistency scan in '{repo_name}'...")
-        result = inspect_branch_changes(repo_dir, base_branch=base_branch or None)
+        result = await asyncio.to_thread(inspect_branch_changes, repo_dir, base_branch=base_branch or None)
         result["repository"] = repo_name
         report_progress(
             f"Found {result['changedFileCount']} changed file(s) on '{result['currentBranch']}' "
@@ -92,7 +93,7 @@ async def scan_unused_files(repo: str = "", subdir: str = "") -> str:
         repo_name, repo_dir = _resolve_active_repo(repo)
         scope_label = f"{repo_name}/{subdir}" if subdir else repo_name
         report_progress(f"Scanning '{scope_label}' for unused, orphaned, or redundant files...")
-        result = find_unused_files(repo_dir, subdir=subdir or None)
+        result = await asyncio.to_thread(find_unused_files, repo_dir, subdir=subdir or None)
         result["repository"] = repo_name
         report_progress(
             f"Scanned {result['scannedFileCount']} file(s) in '{repo_name}' — "
@@ -111,7 +112,7 @@ async def get_file_diff(repo: str, rel_path: str, base_branch: str = "") -> str:
     """
     try:
         repo_name, repo_dir = _resolve_active_repo(repo)
-        result = get_single_file_diff(repo_dir, rel_path, base_branch=base_branch or None)
+        result = await asyncio.to_thread(get_single_file_diff, repo_dir, rel_path, base_branch=base_branch or None)
         result["repository"] = repo_name
         return json.dumps(result, indent=2)
     except Exception as err:
@@ -125,13 +126,8 @@ async def read_repo_file(repo: str, rel_path: str, start_line: int = 1, end_line
     """
     try:
         repo_name, repo_dir = _resolve_active_repo(repo)
-        clean_rel = rel_path.lstrip("/")
-        if ".." in clean_rel.split("/") or ".git" in clean_rel.split("/"):
-            return json.dumps({"error": "Invalid file path."})
-        full_path = os.path.abspath(os.path.join(repo_dir, clean_rel))
-        real_repo = os.path.abspath(repo_dir)
-        if not full_path.startswith(real_repo + os.sep):
-            return json.dumps({"error": "File path escapes repository boundary."})
+        real_repo = os.path.realpath(repo_dir)
+        clean_rel, full_path = _safe_repo_target(real_repo, rel_path)
         if not os.path.isfile(full_path):
             return json.dumps({"error": f"File '{clean_rel}' not found in '{repo_name}'."})
 

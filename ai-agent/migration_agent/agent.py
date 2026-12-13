@@ -9,14 +9,17 @@ refactoring programs) across three explicit gated phases:
   3. Iterative Code & Database Implementation on Feature Branches
 """
 
+import asyncio
 import json
 import logging
 import os
 import re
 import subprocess
+import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
-import requests
+from urllib.parse import quote
+import httpx
 from google.adk.agents import LlmAgent
 from google.adk.tools.function_tool import FunctionTool
 
@@ -83,11 +86,9 @@ def _resolve_project_dir(program_repo: str, program_slug: str) -> tuple[str, str
     if not repo_dir or not os.path.isdir(repo_dir):
         raise ValueError(f"Repository '{program_repo}' not found.")
     slug = _safe_slug(program_slug)
-    proj_dir = os.path.abspath(os.path.join(repo_dir, PROJECT_ROOT_REL, slug))
-    real_repo = os.path.abspath(repo_dir)
-    if not proj_dir.startswith(real_repo + os.sep):
-        raise ValueError("Invalid project directory path.")
-    return repo_dir, proj_dir, slug
+    real_repo = os.path.realpath(repo_dir)
+    _, proj_dir = _safe_repo_target(real_repo, f"{PROJECT_ROOT_REL}/{slug}")
+    return real_repo, proj_dir, slug
 
 
 def _current_git_branch(repo_dir: str) -> str:
@@ -118,7 +119,7 @@ def _write_manifest(proj_dir: str, manifest: Dict[str, Any]) -> None:
     os.makedirs(proj_dir, exist_ok=True)
     manifest["updatedAt"] = datetime.now(timezone.utc).isoformat()
     manifest_path = os.path.join(proj_dir, "program.json")
-    tmp_path = os.path.join(proj_dir, f".program.json.{os.getpid()}.tmp")
+    tmp_path = os.path.join(proj_dir, f".program.json.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     with open(tmp_path, "w", encoding="utf-8") as fh:
         json.dump(manifest, fh, indent=2)
         fh.write("\n")
@@ -134,21 +135,27 @@ async def load_migration_project(program_repo: str, program_slug: str) -> str:
     try:
         repo_dir, proj_dir, slug = _resolve_project_dir(program_repo, program_slug)
         manifest = _read_manifest(proj_dir)
-        branch = _current_git_branch(repo_dir)
+        branch = await asyncio.to_thread(_current_git_branch, repo_dir)
 
         files: List[str] = []
         if os.path.isdir(proj_dir):
             for root, dirs, fnames in os.walk(proj_dir):
-                dirs[:] = sorted(d for d in dirs if d != ".git")
+                dirs[:] = sorted(
+                    d for d in dirs
+                    if d != ".git" and not os.path.islink(os.path.join(root, d))
+                )
                 for fn in sorted(fnames):
                     full = os.path.join(root, fn)
+                    if os.path.islink(full):
+                        continue
                     files.append(os.path.relpath(full, repo_dir))
 
+        expected_branch = manifest.get("programBranch") or "" if isinstance(manifest, dict) else ""
         return json.dumps({
             "programRepo": program_repo,
             "programSlug": slug,
             "checkedOutBranch": branch,
-            "branchMismatch": False,
+            "branchMismatch": bool(expected_branch and branch and expected_branch != branch),
             "manifest": manifest,
             "deliverableFiles": files,
             "supportedDialectAdapters": list_supported_adapters(),
@@ -281,8 +288,9 @@ async def run_deterministic_db_assessment(
     try:
         report_progress(f"Fetching schema metadata for {db}.{schema} from Visulate API...")
         base = _api_base_url()
-        url = f"{base}/api/modernization/schema-metadata/{db}/{schema}"
-        resp = requests.get(url, timeout=90)
+        url = f"{base}/api/modernization/schema-metadata/{quote(str(db), safe='')}/{quote(str(schema), safe='')}"
+        async with httpx.AsyncClient(timeout=90.0) as client:
+            resp = await client.get(url)
         if resp.status_code != 200:
             return json.dumps({
                 "error": f"Failed to fetch schema metadata ({resp.status_code}): {resp.text[:400]}"
@@ -396,8 +404,12 @@ async def generate_target_table_ddl(
     """
     try:
         base = _api_base_url()
-        url = f"{base}/api/modernization/table-metadata/{db}/{schema}/{table_name}"
-        resp = requests.get(url, timeout=45)
+        url = (
+            f"{base}/api/modernization/table-metadata/"
+            f"{quote(str(db), safe='')}/{quote(str(schema), safe='')}/{quote(str(table_name), safe='')}"
+        )
+        async with httpx.AsyncClient(timeout=45.0) as client:
+            resp = await client.get(url)
         if resp.status_code != 200:
             return json.dumps({"error": f"Failed to fetch table metadata ({resp.status_code}): {resp.text[:300]}"})
         meta = resp.json()
@@ -424,19 +436,26 @@ async def list_repo_files(repo: str, subdir: str = "", max_files: int = 200) -> 
         if not repo_dir or not os.path.isdir(repo_dir):
             return json.dumps({"error": f"Repository '{repo}' not found."})
 
-        base_dir = os.path.abspath(os.path.join(repo_dir, subdir.lstrip("/"))) if subdir else os.path.abspath(repo_dir)
-        real_repo = os.path.abspath(repo_dir)
-        if base_dir != real_repo and not base_dir.startswith(real_repo + os.sep):
-            return json.dumps({"error": "Invalid subdirectory path."})
+        real_repo = os.path.realpath(repo_dir)
+        if subdir:
+            _, base_dir = _safe_repo_target(real_repo, subdir)
+        else:
+            base_dir = real_repo
         if not os.path.isdir(base_dir):
             return json.dumps({"error": f"Directory '{subdir}' does not exist in '{repo}'."})
 
         files: List[str] = []
         skip = {".git", "node_modules", "vendor", "dist", "build", "__pycache__", ".venv"}
         for root, dirs, fnames in os.walk(base_dir):
-            dirs[:] = sorted(d for d in dirs if d not in skip)
+            dirs[:] = sorted(
+                d for d in dirs
+                if d not in skip and not os.path.islink(os.path.join(root, d))
+            )
             for fn in sorted(fnames):
-                files.append(os.path.relpath(os.path.join(root, fn), real_repo))
+                full = os.path.join(root, fn)
+                if os.path.islink(full):
+                    continue
+                files.append(os.path.relpath(full, real_repo).replace("\\", "/"))
                 if len(files) >= max_files:
                     return json.dumps({"repo": repo, "truncated": True, "files": files}, indent=2)
         return json.dumps({"repo": repo, "truncated": False, "files": files}, indent=2)
@@ -453,11 +472,8 @@ async def read_repo_file(repo: str, rel_path: str, start_line: int = 1, end_line
         if not repo_dir or not os.path.isdir(repo_dir):
             return json.dumps({"error": f"Repository '{repo}' not found."})
 
-        clean_rel = rel_path.lstrip("/")
-        full_path = os.path.abspath(os.path.join(repo_dir, clean_rel))
-        real_repo = os.path.abspath(repo_dir)
-        if not full_path.startswith(real_repo + os.sep) or ".git" in clean_rel.split("/"):
-            return json.dumps({"error": "Invalid file path."})
+        real_repo = os.path.realpath(repo_dir)
+        clean_rel, full_path = _safe_repo_target(real_repo, rel_path)
         if not os.path.isfile(full_path):
             return json.dumps({"error": f"File '{clean_rel}' not found in '{repo}'."})
 
@@ -502,14 +518,12 @@ async def write_project_document(
     """
     try:
         repo_dir, proj_dir, slug = _resolve_project_dir(program_repo, program_slug)
-        clean_doc = doc_path.lstrip("/")
-        if ".." in clean_doc.split("/") or ".git" in clean_doc.split("/"):
+        clean_doc = str(doc_path or "").replace("\\", "/").lstrip("/")
+        if not clean_doc or ".." in clean_doc.split("/") or ".git" in clean_doc.split("/"):
             return json.dumps({"error": "Invalid document path."})
-        full_path = os.path.abspath(os.path.join(proj_dir, clean_doc))
-        if not full_path.startswith(proj_dir + os.sep):
+        rel_to_repo, full_path = _safe_repo_target(repo_dir, f"{PROJECT_ROOT_REL}/{slug}/{clean_doc}")
+        if os.path.commonpath([proj_dir, full_path]) != proj_dir or full_path == proj_dir:
             return json.dumps({"error": "Document path escapes project folder."})
-
-        rel_to_repo = os.path.relpath(full_path, repo_dir).replace("\\", "/")
         write_text_tracked(full_path, content.rstrip() + "\n", repo=program_repo, rel_path=rel_to_repo)
         manifest = _read_manifest(proj_dir)
         if manifest:

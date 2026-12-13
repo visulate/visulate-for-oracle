@@ -218,7 +218,7 @@ router.use('/api/git', (req, res, next) => {
     if (!principal) {
       return res.status(401).json({ error: 'Authentication required for server-mode git operations' });
     }
-    if (!/^[a-zA-Z0-9._-]+$/.test(principal)) {
+    if (!gitService.isValidServerPrincipal(principal)) {
       return res.status(400).json({ error: 'Invalid authenticated user identity' });
     }
   }
@@ -235,7 +235,10 @@ router.use('/api/git', (req, res, next) => {
 
 function handleGitError(res, err) {
   const msg = err && err.message ? err.message : String(err || 'Unknown error');
-  if (err && err.code === 'EEXIST') {
+  if (err && (err.code === 'EEXIST' || err.code === 'ECONFLICT')) {
+    return res.status(409).json({ error: msg });
+  }
+  if (/uncommitted changes|already exists/i.test(msg)) {
     return res.status(409).json({ error: msg });
   }
   if (msg.includes('Invalid') || msg.includes('required') || msg.includes('unsafe') || msg.includes('not configured') || msg.includes('No files selected') || msg.includes('Cannot associate')) {
@@ -672,8 +675,13 @@ router.use('/api/modernization/programs', checkGitFeatureEnabled, (req, res, nex
   const principal = req.user?.username || req.user?.id || req.user?.sub
     || getConfiguredPrincipal(req)
     || null;
-  if (gitMode === 'server' && !principal) {
-    return res.status(401).json({ error: 'Authentication required for server-mode modernization operations' });
+  if (gitMode === 'server') {
+    if (!principal) {
+      return res.status(401).json({ error: 'Authentication required for server-mode modernization operations' });
+    }
+    if (!gitService.isValidServerPrincipal(principal)) {
+      return res.status(400).json({ error: 'Invalid authenticated user identity' });
+    }
   }
   req.userContext = { username: principal };
   next();
@@ -789,7 +797,7 @@ const attachAiUserContext = (req, res, next) => {
     || null;
 
   if (gitMode === 'server') {
-    if (trustedPrincipal && !/^[a-zA-Z0-9._-]+$/.test(trustedPrincipal)) {
+    if (trustedPrincipal && !gitService.isValidServerPrincipal(trustedPrincipal)) {
       return res.status(400).json({ error: 'Invalid authenticated user identity' });
     }
     req.userContext = { username: trustedPrincipal };
@@ -813,7 +821,7 @@ const requireAiServerAuth = (req, res, next) => {
 
 router.route('/ai')
   .get(aiService.aiEnabled)
-  .post(validate({ body: aiBodySchema }), attachAiUserContext, (req, res, next) => {
+  .post(validate({ body: aiBodySchema }), attachAiUserContext, requireAiServerAuth, (req, res, next) => {
     aiService.generativeAI(req, res, next);
   });
 

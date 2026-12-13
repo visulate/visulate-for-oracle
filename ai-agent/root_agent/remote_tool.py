@@ -1,4 +1,5 @@
 import logging
+import codecs
 import httpx
 import json
 import asyncio
@@ -55,14 +56,17 @@ def create_remote_delegate_tool(agent_name: str, endpoint_url: str) -> FunctionT
                 ) as response:
                     response.raise_for_status()
                     line_buffer = ""
+                    utf8_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
                     async for chunk in response.aiter_bytes():
                         if not chunk:
                             continue
 
-                        chunk_str = chunk.decode('utf-8', errors='ignore')
+                        chunk_str = utf8_decoder.decode(chunk, final=False)
+                        if not chunk_str:
+                            continue
 
-                        # Filter out heartbeats (single spaces used for keep-alive) when buffer is empty
-                        if chunk_str == " " and not line_buffer:
+                        # Filter out keep-alive heartbeat chunks (single spaces) even while buffering a marker line
+                        if chunk_str == " ":
                             continue
 
                         # Buffer control marker lines (▌STATUS:, ▌FILE_CHANGE:, ▌ERROR:, ▌SUCCESS:)
@@ -87,7 +91,7 @@ def create_remote_delegate_tool(agent_name: str, endpoint_url: str) -> FunctionT
                                     # so the LLM is aware of the final status and deliverables.
                                     if "▌ERROR:" in line or "▌SUCCESS:" in line:
                                         full_response.append(line + "\n")
-                                elif line.strip():
+                                else:
                                     full_response.append(line + "\n")
                                     if stream_callback:
                                         try:
@@ -101,6 +105,10 @@ def create_remote_delegate_tool(agent_name: str, endpoint_url: str) -> FunctionT
                                     stream_callback(chunk_str)
                                 except Exception as cb_err:
                                     logger.warning(f"stream_callback error (ignored): {cb_err}")
+
+                    tail_str = utf8_decoder.decode(b"", final=True)
+                    if tail_str:
+                        line_buffer += tail_str
 
                     # Flush any trailing buffered line at EOF
                     if line_buffer:

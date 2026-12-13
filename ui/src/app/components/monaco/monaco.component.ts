@@ -94,7 +94,7 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
   public baseReposDir: string = '';
   public memoryRepoName: string = 'visulate-memory';
   public localRepos: Array<{ folderName: string; fullPath: string; isGitRepo: boolean; isMemoryRepo?: boolean; hasRemote?: boolean }> = [];
-  public dbEndpoints: Array<{ endpoint: string; description: string }> = [];
+  public dbEndpoints: Array<{ endpoint: string; description: string; dbType?: string }> = [];
   public associations: Array<{ db: string; repo: string; role: string }> = [];
   public gitStatus: {
     projectId: string;
@@ -155,12 +155,21 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
     }
   }
 
+  private buildTabMonacoUri(repo: string, filePath: string): any {
+    const safeRepo = encodeURIComponent(repo || 'default');
+    const safePath = (filePath || 'untitled')
+      .replace(/\\/g, '/')
+      .split('/')
+      .filter(Boolean)
+      .map(seg => encodeURIComponent(seg))
+      .join('/') || 'untitled';
+    return monaco.Uri.parse(`inmemory://workbench/${safeRepo}/${safePath}`);
+  }
+
   private disposeTabMonacoModel(repo: string, filePath: string): void {
     if (typeof monaco === 'undefined' || !monaco?.editor) return;
     try {
-      const safeRepo = (repo || 'default').replace(/[^a-zA-Z0-9._-]/g, '_');
-      const safePath = (filePath || 'untitled').replace(/[^a-zA-Z0-9._-]/g, '_');
-      const uri = monaco.Uri.parse(`inmemory://workbench/${safeRepo}/${safePath}`);
+      const uri = this.buildTabMonacoUri(repo, filePath);
       const model = monaco.editor.getModel(uri);
       if (model) {
         model.dispose();
@@ -361,15 +370,23 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
           this.closeTab(existingTab);
         }
       } else if (!existingTab.isDirty) {
-        existingTab.content = change.after || '';
-        existingTab.savedContent = change.after || '';
-        existingTab.loaded = true;
-        if (this.activeTabKey === key && this.viewMode === 'editor' && !this.activeCompare && !this.activeAiDiff) {
-          this.activeFileContent = existingTab.content;
-          this.setMarkdownPreview(existingTab.content);
-          try {
-            this.updateSingleEditorModel();
-          } catch (_) { }
+        if (change.truncated) {
+          // Never overwrite tab buffers with a truncated preview snapshot; reload full content from disk
+          existingTab.loaded = false;
+          if (this.activeTabKey === key && this.viewMode === 'editor' && !this.activeCompare && !this.activeAiDiff) {
+            this.loadFileContent();
+          }
+        } else {
+          existingTab.content = change.after || '';
+          existingTab.savedContent = change.after || '';
+          existingTab.loaded = true;
+          if (this.activeTabKey === key && this.viewMode === 'editor' && !this.activeCompare && !this.activeAiDiff) {
+            this.activeFileContent = existingTab.content;
+            this.setMarkdownPreview(existingTab.content);
+            try {
+              this.updateSingleEditorModel();
+            } catch (_) { }
+          }
         }
       }
     }
@@ -399,16 +416,19 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
     }
     const tab = this.ensureTabEntry(repo, change.path);
     tab.aiDiff = change;
-    tab.content = change.after || '';
-    tab.savedContent = change.after || '';
-    tab.isDirty = false;
-    tab.loaded = true;
+    // Never overwrite unsaved user edits or replace full tab content with a truncated preview snapshot
+    if (!tab.isDirty && !change.truncated) {
+      tab.content = change.after || '';
+      tab.savedContent = change.after || '';
+      tab.isDirty = false;
+      tab.loaded = true;
+    }
 
     this.activeTabKey = tab.key;
     this.activeCompare = null;
     this.activeAiDiff = change;
     this.selectedFilePath = change.path;
-    this.activeFileContent = change.after || '';
+    this.activeFileContent = tab.isDirty ? tab.content : (change.truncated ? tab.content : (change.after || ''));
     this.originalContent = change.before || '';
     this.modifiedContent = change.after || '';
     this.viewMode = 'diff';
@@ -499,18 +519,28 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
       return;
     }
 
+    if (target.truncated) {
+      this.snackBar.open(
+        `Cannot revert '${target.path}' from AI snapshot because the inline preview was truncated. Use Git Discard Changes instead.`,
+        'Dismiss',
+        { duration: 6000 }
+      );
+      return;
+    }
+
     const confirmMsg = target.action === 'deleted'
       ? `Restore AI-deleted file '${target.path}' from its before snapshot?`
       : `Revert AI edits to '${target.path}' back to its before snapshot?`;
     if (!confirm(confirmMsg)) {
       return;
     }
+    const targetTabKey = this.makeTabKey(repo, target.path);
     this.restService.saveGitFile$(repo, target.path, target.before || '').subscribe({
       next: () => {
         if (typeof this.state.clearLatestAiFileChange === 'function') {
           this.state.clearLatestAiFileChange(repo, target.path);
         }
-        const tab = this.openTabs.find(t => t.key === this.makeTabKey(repo, target.path));
+        const tab = this.openTabs.find(t => t.key === targetTabKey);
         if (tab) {
           tab.content = target.before || '';
           tab.savedContent = target.before || '';
@@ -518,20 +548,28 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
           tab.loaded = true;
           tab.aiDiff = null;
         }
-        this.activeAiDiff = null;
-        this.activeFileContent = target.before || '';
-        this.setMarkdownPreview(this.activeFileContent);
-        this.viewMode = 'editor';
-        this.cdRef.detectChanges();
-        setTimeout(() => {
-          if (this.isDestroyed) return;
-          this.initMonaco();
-          this.updateSingleEditorModel();
-          if (this.monacoEditor) this.monacoEditor.layout();
+        const isStillActiveTarget = this.activeTabKey === targetTabKey
+          || (this.activeAiDiff && this.makeTabKey(this.activeAiDiff.repo || repo, this.activeAiDiff.path) === targetTabKey);
+        if (isStillActiveTarget) {
+          this.activeAiDiff = null;
+          this.activeFileContent = target.before || '';
+          this.setMarkdownPreview(this.activeFileContent);
+          this.viewMode = 'editor';
+          this.cdRef.detectChanges();
+          setTimeout(() => {
+            if (this.isDestroyed) return;
+            this.initMonaco();
+            this.updateSingleEditorModel();
+            if (this.monacoEditor) this.monacoEditor.layout();
+            this.loadWorkspaceFiles(repo, repo === this.selectedRepoFolder);
+            this.loadGitStatus();
+            this.cdRef.detectChanges();
+          }, 0);
+        } else {
           this.loadWorkspaceFiles(repo, repo === this.selectedRepoFolder);
           this.loadGitStatus();
           this.cdRef.detectChanges();
-        }, 0);
+        }
         this.snackBar.open(`Reverted AI changes to '${target.path}'`, 'Dismiss', { duration: 4000 });
       },
       error: (err) => {
@@ -1801,7 +1839,8 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
         if (Array.isArray(endpoints) && endpoints.length > 0) {
           this.dbEndpoints = endpoints.map((ep: any) => ({
             endpoint: ep.endpoint,
-            description: ep.description || ep.endpoint
+            description: ep.description || ep.endpoint,
+            dbType: ep.dbType || 'oracle'
           }));
         }
         if (repos) {
@@ -1894,9 +1933,16 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
     }
     this.destroy$.next();
     this.destroy$.complete();
+    if (this.statusTimer) {
+      clearTimeout(this.statusTimer);
+      this.statusTimer = null;
+    }
     if (this.resizeObserver) {
       this.resizeObserver.disconnect();
       this.resizeObserver = null;
+    }
+    for (const tab of this.openTabs) {
+      this.disposeTabMonacoModel(tab.repo, tab.path);
     }
     this.disposeEditors();
   }
@@ -1918,7 +1964,7 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
       this.originalModel.dispose();
       this.originalModel = null;
     }
-    if (this.modifiedModel) {
+    if (this.modifiedModel && typeof this.modifiedModel.dispose === 'function') {
       this.modifiedModel.dispose();
       this.modifiedModel = null;
     }
@@ -1958,7 +2004,8 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
         if (Array.isArray(endpoints) && endpoints.length > 0) {
           this.dbEndpoints = endpoints.map((ep: any) => ({
             endpoint: ep.endpoint,
-            description: ep.description || ep.endpoint
+            description: ep.description || ep.endpoint,
+            dbType: ep.dbType || 'oracle'
           }));
           if (this.dbEndpoints.length > 0 && !this.selectedDbConnection) {
             const ctxDb = this.state.getCurrentContext()?.endpoint;
@@ -1981,7 +2028,8 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
         if (res && res.databases) {
           this.dbEndpoints = res.databases.map((ep: any) => ({
             endpoint: ep.endpoint,
-            description: ep.description || ep.endpoint
+            description: ep.description || ep.endpoint,
+            dbType: ep.dbType || 'oracle'
           }));
           if (this.dbEndpoints.length > 0 && !this.selectedDbConnection) {
             const ctxDb = this.state.getCurrentContext()?.endpoint;
@@ -2641,7 +2689,6 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
         this.isLoading = false;
         const rawMsg = err?.error?.error || err?.message || 'Unknown error';
         this.handleGitOperationError('Create Branch', rawMsg);
-        this.snackBar.open(`Create branch failed: ${rawMsg}`, 'Dismiss', { duration: 6000 });
         this.cdRef.detectChanges();
       }
     });
@@ -3048,6 +3095,18 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
     this.selectedFolderPath = '';
     this.selectedFilePath = filePath;
 
+    if (this.viewMode === 'migration') {
+      this.viewMode = 'editor';
+      this.activeCompare = null;
+      this.activeAiDiff = null;
+      this.cdRef.detectChanges();
+      setTimeout(() => {
+        if (this.isDestroyed) return;
+        this.initMonaco();
+        if (this.monacoEditor) this.monacoEditor.layout();
+      }, 0);
+    }
+
     if (tab.isMarkdown) {
       this.mdViewMode = options?.mdMode || tab.mdViewMode || 'edit';
       tab.mdViewMode = this.mdViewMode;
@@ -3078,7 +3137,7 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
     }
 
     const currentParams = this.route.snapshot.queryParams;
-    const shouldClearMode = this.viewMode !== 'migration' && currentParams['mode'] === 'migration';
+    const shouldClearMode = currentParams['mode'] === 'migration';
     if (currentParams['file'] !== filePath || currentParams['projectId'] !== targetRepo || currentParams['db'] !== this.selectedDbConnection || shouldClearMode) {
       this.router.navigate([], {
         relativeTo: this.route,
@@ -3534,9 +3593,7 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
     if (!this.monacoEditor) return;
 
     const lang = this.detectLanguage(this.selectedFilePath);
-    const safeRepo = (this.selectedRepoFolder || this.projectId || 'default').replace(/[^a-zA-Z0-9._-]/g, '_');
-    const safePath = (this.selectedFilePath || 'untitled').replace(/[^a-zA-Z0-9._-]/g, '_');
-    const uri = monaco.Uri.parse(`inmemory://workbench/${safeRepo}/${safePath}`);
+    const uri = this.buildTabMonacoUri(this.selectedRepoFolder || this.projectId || 'default', this.selectedFilePath || 'untitled');
 
     this.isUpdatingModelProgrammatically = true;
     try {
@@ -3554,8 +3611,11 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
       this.setMarkdownPreview(this.activeFileContent || '');
     } catch (e) {
       console.warn('Fallback monaco model creation:', e);
-      const fallbackModel = monaco.editor.createModel(this.activeFileContent || '', lang);
-      this.monacoEditor.setModel(fallbackModel);
+      if (this.monacoModel) {
+        this.monacoModel.dispose();
+      }
+      this.monacoModel = monaco.editor.createModel(this.activeFileContent || '', lang);
+      this.monacoEditor.setModel(this.monacoModel);
       this.setMarkdownPreview(this.activeFileContent || '');
     } finally {
       this.isUpdatingModelProgrammatically = false;
@@ -3586,6 +3646,11 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
     this.originalModel = monaco.editor.createModel(this.originalContent, lang);
     this.modifiedModel = monaco.editor.createModel(this.modifiedContent, lang);
 
+    if (typeof this.diffEditor.updateOptions === 'function') {
+      this.diffEditor.updateOptions({
+        readOnly: Boolean(this.activeAiDiff?.truncated)
+      });
+    }
     this.diffEditor.setModel({
       original: this.originalModel,
       modified: this.modifiedModel
@@ -3595,6 +3660,15 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
   public saveDraft(): void {
     const targetId = this.selectedRepoFolder || this.projectId;
     if (!this.selectedFilePath || !targetId) return;
+
+    if (this.viewMode === 'diff' && this.activeAiDiff?.truncated) {
+      this.snackBar.open(
+        'Cannot save while viewing a truncated AI diff preview. Exit AI Diff to edit and save the full file.',
+        'Dismiss',
+        { duration: 5000 }
+      );
+      return;
+    }
 
     let contentToSave = '';
     if (this.viewMode === 'editor' && this.monacoEditor) {

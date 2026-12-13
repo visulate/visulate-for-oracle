@@ -5,7 +5,7 @@ from google.adk.agents import LlmAgent
 from google.adk.tools.function_tool import FunctionTool
 from google import genai
 
-from common.config import get_ai_model, resolve_repo_path, ensure_memory_repo
+from common.config import ensure_vertex_ai_defaults, get_ai_model, resolve_repo_path, ensure_memory_repo
 from common.context import progress_callback_var, session_id_var, stream_callback_var, ui_context_var
 from common.tools import get_mcp_toolsets
 from common.readme_builder import update_visulate_readme
@@ -82,10 +82,10 @@ def create_generate_all_readmes_tool() -> FunctionTool:
             if not repo_path or not os.path.exists(repo_path):
                 return f"Error: Repository workspace '{project_id}' not found. Please select a Git repository in the Application Workbench."
 
-            if os.getenv("GOOGLE_GENAI_USE_VERTEXAI", "").lower() in ("true", "1"):
+            if ensure_vertex_ai_defaults():
                 client = genai.Client()
             else:
-                api_key = os.getenv("GOOGLE_API_KEY") or os.getenv("GOOGLE_AI_KEY")
+                api_key = os.getenv("GOOGLE_API_KEY") or os.getenv("GOOGLE_AI_KEY") or os.getenv("GEMINI_API_KEY")
                 client = genai.Client(api_key=api_key) if api_key else None
 
             result = await run_bottom_up_readme_generation(
@@ -191,10 +191,10 @@ def create_validate_directory_tool() -> FunctionTool:
             if not repo_path or not os.path.exists(repo_path):
                 return f"Error: Repository workspace '{project_id}' not found."
 
-            if os.getenv("GOOGLE_GENAI_USE_VERTEXAI", "").lower() in ("true", "1"):
+            if ensure_vertex_ai_defaults():
                 client = genai.Client()
             else:
-                api_key = os.getenv("GOOGLE_API_KEY") or os.getenv("GOOGLE_AI_KEY")
+                api_key = os.getenv("GOOGLE_API_KEY") or os.getenv("GOOGLE_AI_KEY") or os.getenv("GEMINI_API_KEY")
                 client = genai.Client(api_key=api_key) if api_key else None
 
             # Get directory info

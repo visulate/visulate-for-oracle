@@ -339,8 +339,8 @@ def inspect_branch_changes(
     for u_rel in untracked_files[:25]:
         if not _is_scannable(u_rel):
             continue
-        abs_p = os.path.join(repo_dir, u_rel)
-        if not os.path.isfile(abs_p) or os.path.getsize(abs_p) > 200 * 1024:
+        abs_p = _safe_existing_repo_file(repo_dir, u_rel)
+        if not abs_p or os.path.getsize(abs_p) > 200 * 1024:
             continue
         try:
             with open(abs_p, "r", encoding="utf-8", errors="ignore") as fh:
@@ -379,12 +379,48 @@ def inspect_branch_changes(
     }
 
 
+def _safe_existing_repo_file(repo_dir: str, rel_path: str) -> Optional[str]:
+    """Resolves rel_path inside repo_dir, rejecting symlinks, traversal, absolute paths, and .git."""
+    if not rel_path or not isinstance(rel_path, str):
+        return None
+    norm_rel = rel_path.replace("\\", "/")
+    if norm_rel.startswith("/") or os.path.isabs(rel_path):
+        return None
+    parts = [p for p in norm_rel.split("/") if p]
+    if not parts or ".." in parts or "." in parts or ".git" in parts:
+        return None
+    canonical_repo = os.path.realpath(repo_dir)
+    curr = canonical_repo
+    for part in parts:
+        curr = os.path.join(curr, part)
+        if os.path.islink(curr):
+            return None
+    abs_p = os.path.abspath(curr)
+    if os.path.commonpath([canonical_repo, abs_p]) != canonical_repo or abs_p == canonical_repo:
+        return None
+    real_p = os.path.realpath(abs_p)
+    if os.path.commonpath([canonical_repo, real_p]) != canonical_repo or real_p == canonical_repo:
+        return None
+    if ".git" in os.path.relpath(real_p, canonical_repo).split(os.sep):
+        return None
+    if not os.path.isfile(real_p):
+        return None
+    return real_p
+
+
 def _scan_added_lines_in_diff(diff_text: str) -> List[Dict[str, Any]]:
     findings: List[Dict[str, Any]] = []
     current_file = ""
     current_line = 0
 
     for raw_line in (diff_text or "").splitlines():
+        if raw_line.startswith("diff --git "):
+            current_file = ""
+            current_line = 0
+            continue
+        if raw_line.startswith("+++ /dev/null"):
+            current_file = ""
+            continue
         if raw_line.startswith("+++ b/"):
             current_file = raw_line[6:].strip()
             continue
@@ -408,7 +444,7 @@ def _scan_added_lines_in_diff(diff_text: str) -> List[Dict[str, Any]]:
                             "snippet": added_text.strip()[:160],
                         })
             current_line += 1
-        elif not raw_line.startswith("-"):
+        elif raw_line.startswith(" "):
             current_line += 1
 
     return findings
@@ -418,8 +454,8 @@ def _scan_untracked_file(repo_dir: str, rel_path: str) -> List[Dict[str, Any]]:
     findings: List[Dict[str, Any]] = []
     if not _is_scannable(rel_path) or rel_path.lower().endswith(".md"):
         return findings
-    abs_p = os.path.join(repo_dir, rel_path)
-    if not os.path.isfile(abs_p) or os.path.getsize(abs_p) > 512 * 1024:
+    abs_p = _safe_existing_repo_file(repo_dir, rel_path)
+    if not abs_p or os.path.getsize(abs_p) > 512 * 1024:
         return findings
     try:
         with open(abs_p, "r", encoding="utf-8", errors="ignore") as fh:
@@ -456,13 +492,14 @@ def _check_design_consistency(repo_dir: str, changed_files: List[Dict[str, str]]
     inconsistencies: List[Dict[str, Any]] = []
     link_pattern = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
 
+    canonical_repo = os.path.realpath(repo_dir)
     # 1. Check broken relative Markdown links in changed .md files
     for item in changed_files:
         rel_path = item["path"]
         if not rel_path.lower().endswith(".md"):
             continue
-        abs_p = os.path.join(repo_dir, rel_path)
-        if not os.path.isfile(abs_p):
+        abs_p = _safe_existing_repo_file(canonical_repo, rel_path)
+        if not abs_p:
             continue
         try:
             with open(abs_p, "r", encoding="utf-8", errors="ignore") as fh:
@@ -475,9 +512,17 @@ def _check_design_consistency(repo_dir: str, changed_files: List[Dict[str, str]]
             target = m.group(1).strip().split("#")[0].split("?")[0]
             if not target or target.startswith(("http://", "https://", "mailto:", "file://", "#")):
                 continue
-            resolved_rel = os.path.normpath(os.path.join(file_dir, target))
-            resolved_root = os.path.normpath(os.path.join(repo_dir, target.lstrip("/")))
-            if not os.path.exists(resolved_rel) and not os.path.exists(resolved_root):
+            resolved_rel = os.path.realpath(os.path.normpath(os.path.join(file_dir, target)))
+            resolved_root = os.path.realpath(os.path.normpath(os.path.join(canonical_repo, target.lstrip("/"))))
+            rel_in_repo = (
+                os.path.commonpath([canonical_repo, resolved_rel]) == canonical_repo
+                and os.path.exists(resolved_rel)
+            )
+            root_in_repo = (
+                os.path.commonpath([canonical_repo, resolved_root]) == canonical_repo
+                and os.path.exists(resolved_root)
+            )
+            if not rel_in_repo and not root_in_repo:
                 inconsistencies.append({
                     "rule": "BROKEN_DOC_LINK",
                     "severity": "medium",
@@ -488,11 +533,12 @@ def _check_design_consistency(repo_dir: str, changed_files: List[Dict[str, str]]
                 })
 
     # 2. Cross-check docs/projects/*/program.json against SOW / Implementation Plan frontmatter & referenced docs
-    projects_root = os.path.join(repo_dir, "docs", "projects")
-    if os.path.isdir(projects_root):
+    projects_root = os.path.join(canonical_repo, "docs", "projects")
+    if os.path.isdir(projects_root) and not os.path.islink(projects_root) and not os.path.islink(os.path.join(canonical_repo, "docs")):
         for slug in sorted(os.listdir(projects_root)):
-            manifest_path = os.path.join(projects_root, slug, "program.json")
-            if not os.path.isfile(manifest_path):
+            manifest_rel = f"docs/projects/{slug}/program.json"
+            manifest_path = _safe_existing_repo_file(canonical_repo, manifest_rel)
+            if not manifest_path:
                 continue
             try:
                 with open(manifest_path, "r", encoding="utf-8") as fh:
@@ -504,14 +550,14 @@ def _check_design_consistency(repo_dir: str, changed_files: List[Dict[str, str]]
             req = gates.get("requirements", {})
             req_doc = req.get("docPath")
             if req_doc:
-                abs_req = os.path.join(repo_dir, req_doc)
-                if not os.path.isfile(abs_req):
+                abs_req = _safe_existing_repo_file(canonical_repo, req_doc)
+                if not abs_req:
                     inconsistencies.append({
                         "rule": "MISSING_MANIFEST_DOC",
                         "severity": "high",
                         "category": "consistency",
-                        "file": os.path.relpath(manifest_path, repo_dir),
-                        "message": f"program.json references requirements doc '{req_doc}' which does not exist.",
+                        "file": manifest_rel,
+                        "message": f"program.json references requirements doc '{req_doc}' which does not exist inside the repository.",
                         "recommendation": "Create the missing document or fix `gates.requirements.docPath`.",
                     })
                 else:
@@ -531,12 +577,12 @@ def _check_design_consistency(repo_dir: str, changed_files: List[Dict[str, str]]
             for wp in manifest.get("workPackages", []):
                 for field in ("designDoc", "specPath"):
                     p = wp.get(field)
-                    if p and not os.path.exists(os.path.join(repo_dir, p)):
+                    if p and not _safe_existing_repo_file(canonical_repo, p):
                         inconsistencies.append({
                             "rule": "MISSING_WORK_PACKAGE_REF",
                             "severity": "medium",
                             "category": "consistency",
-                            "file": os.path.relpath(manifest_path, repo_dir),
+                            "file": manifest_rel,
                             "message": f"Work package '{wp.get('id')}' references missing {field} '{p}'.",
                             "recommendation": f"Create '{p}' or update `{field}` in program.json.",
                         })

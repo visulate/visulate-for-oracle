@@ -283,6 +283,16 @@ async function generativeAI(req, res, next) {
   try {
     const gitMode = (process.env.GIT_MODE || 'local').toLowerCase();
     const userContext = req.userContext || (req.user ? { username: req.user.username || req.user.id || req.user.sub || req.user } : null);
+    if (typeof req.body.context === 'string' && req.body.context.trim()) {
+      try {
+        const parsedCtx = JSON.parse(req.body.context);
+        if (parsedCtx && typeof parsedCtx === 'object' && !Array.isArray(parsedCtx)) {
+          req.body.context = parsedCtx;
+        }
+      } catch (_) {
+        // Leave non-JSON string context as-is; server-mode username enforcement still applies below
+      }
+    }
     const hasContextObj = typeof req.body.context === 'object' && req.body.context !== null && !Array.isArray(req.body.context);
 
     if (gitMode === 'server') {
@@ -1509,23 +1519,12 @@ function createMcpServer() {
     },
     async ({ db, owner }) => {
       try {
-        const result = await modernizationService.collectSchemaMigrationMetadata(db, owner);
+        const result = await modernizationService.collectSchemaMigrationSummary(db, owner);
         return {
           content: [
             {
               type: 'text',
-              text: JSON.stringify({
-                db: result.db,
-                owner: result.owner,
-                dbType: result.dbType,
-                objectCount: result.objects.length,
-                columnCount: result.columns.length,
-                sourceUnitCount: result.sources.length,
-                invalidObjectCount: result.invalid_objects.length,
-                dbLinkCount: result.db_links.length,
-                missingCommentsCount: result.missing_comments_count,
-                topTableVolumes: (result.table_volumes || []).slice(0, 20)
-              }, null, 2)
+              text: JSON.stringify(result, null, 2)
             }
           ]
         };

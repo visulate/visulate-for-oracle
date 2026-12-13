@@ -100,8 +100,22 @@ class BackgroundJob:
         path = payload.get("path", "")
         if not path:
             return
-        for existing in self.file_changes:
+        new_action = payload.get("action")
+        for idx, existing in enumerate(self.file_changes):
             if existing.get("repo") == repo and existing.get("path") == path:
+                orig_action = existing.get("action")
+                # Reconcile net action across multiple mutations to the same file
+                if orig_action == "created" and new_action == "deleted":
+                    self.file_changes.pop(idx)
+                    return
+                if orig_action == "modified" and new_action == "deleted":
+                    existing["action"] = "deleted"
+                elif orig_action == "deleted" and new_action in ("created", "modified"):
+                    if existing.get("before", "") == payload.get("after", ""):
+                        self.file_changes.pop(idx)
+                        return
+                    existing["action"] = "modified"
+
                 # Preserve earliest 'before' snapshot and merge latest 'after' for true net diff
                 existing["after"] = payload.get("after", existing.get("after", ""))
                 existing["timestamp"] = payload.get("timestamp", existing.get("timestamp"))
@@ -188,6 +202,9 @@ class JobRegistry:
         owner_username: Optional[str] = None,
     ) -> BackgroundJob:
         self._prune()
+        # Clear any prior cancellation mark so a cancelled turn does not poison future turns of this session
+        from common.context import cancelled_sessions
+        cancelled_sessions.discard(session_id)
         job_id = uuid.uuid4().hex
         timeout_limit = get_ai_background_timeout() if detached else get_ai_timeout()
         job = BackgroundJob(
@@ -267,6 +284,7 @@ class JobRegistry:
         text_offset: Optional[int] = None,
         requester_username: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
+        self._prune()
         job = self.authorize_job(job_id, requester_username)
         if not job:
             return None
