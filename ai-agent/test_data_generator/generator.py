@@ -5,6 +5,7 @@ import asyncio
 import httpx
 from typing import List, Dict, Any, Optional
 from google import genai
+from common.config import ensure_vertex_ai_defaults, get_ai_model
 from common.context import progress_callback_var, session_id_var
 
 logger = logging.getLogger(__name__)
@@ -15,7 +16,7 @@ class TestDataGenerator:
     def __init__(self, api_server_url: str, session_id: str):
         self.api_server_url = api_server_url.rstrip('/')
         self.session_id = session_id
-        if os.getenv("GOOGLE_GENAI_USE_VERTEXAI", "").lower() in ("true", "1"):
+        if ensure_vertex_ai_defaults():
             self.genai_client = genai.Client()
         else:
             api_key = os.getenv("GOOGLE_API_KEY") or os.getenv("GOOGLE_AI_KEY") or os.getenv("GEMINI_API_KEY")
@@ -128,7 +129,7 @@ class TestDataGenerator:
                 raise ValueError("GenAI client not initialized. Ensure GOOGLE_GENAI_USE_VERTEXAI=true or GOOGLE_API_KEY is configured.")
             def do_generate():
                 return self.genai_client.models.generate_content(
-                    model="gemini-flash-latest",
+                    model=get_ai_model(),
                     config=genai.types.GenerateContentConfig(
                         response_mime_type="application/json"
                     ),

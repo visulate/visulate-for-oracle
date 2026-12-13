@@ -9,13 +9,13 @@ if [ -f .env ]; then
 fi
 
 if [ "$GOOGLE_GENAI_USE_VERTEXAI" = "true" ] || [ "$GOOGLE_GENAI_USE_VERTEXAI" = "1" ] || [ "$VERTEX_AI" = "true" ]; then
-    echo "Vertex AI check: Using Vertex AI with project: ${GOOGLE_CLOUD_PROJECT:-auto-detect} location: ${GOOGLE_CLOUD_LOCATION:-us-central1}"
+    echo "Vertex AI check: Using Vertex AI with project: ${GOOGLE_CLOUD_PROJECT:-auto-detect} location: ${GOOGLE_CLOUD_LOCATION:-us}"
     export GOOGLE_GENAI_USE_VERTEXAI=true
-    export GOOGLE_CLOUD_LOCATION="${GOOGLE_CLOUD_LOCATION:-us-central1}"
+    export GOOGLE_CLOUD_LOCATION="${GOOGLE_CLOUD_LOCATION:-us}"
 elif [ "$GOOGLE_GENAI_USE_VERTEXAI" != "false" ] && [ -n "$GOOGLE_CLOUD_PROJECT" ] && [ -z "$GOOGLE_AI_KEY" ]; then
-    echo "Vertex AI check: Using Vertex AI with project: ${GOOGLE_CLOUD_PROJECT} location: ${GOOGLE_CLOUD_LOCATION:-us-central1}"
+    echo "Vertex AI check: Using Vertex AI with project: ${GOOGLE_CLOUD_PROJECT} location: ${GOOGLE_CLOUD_LOCATION:-us}"
     export GOOGLE_GENAI_USE_VERTEXAI=true
-    export GOOGLE_CLOUD_LOCATION="${GOOGLE_CLOUD_LOCATION:-us-central1}"
+    export GOOGLE_CLOUD_LOCATION="${GOOGLE_CLOUD_LOCATION:-us}"
 elif [ -z "$GOOGLE_AI_KEY" ]; then
     echo "GOOGLE_AI_KEY check: Not found in environment."
     read -p "Enter your Google AI Key or press Enter to skip AI: " INPUT_KEY
@@ -90,7 +90,7 @@ cleanup() {
     kill_matching_port_processes() {
         local sig="$1"
         if command -v fuser >/dev/null 2>&1; then
-            for port in 3000 5000 $(seq 10000 10010); do
+            for port in 3000 5000 $(seq 10000 10012); do
                 local pids=$(fuser $port/tcp 2>/dev/null)
                 for pid in $pids; do
                     local cmd=$(ps -p "$pid" -o cmd= 2>/dev/null || true)
@@ -102,7 +102,7 @@ cleanup() {
         fi
     }
 
-    # Terminate Visulate processes still listening on ports 3000, 5000, and 10000-10010
+    # Terminate Visulate processes still listening on ports 3000, 5000, and 10000-10012
     kill_matching_port_processes -TERM
 
     # Wait up to 3 seconds for background services to shut down gracefully and finish logging
@@ -135,8 +135,8 @@ cleanup() {
 }
 trap cleanup INT TERM EXIT
 
-# Clean up any stale Visulate processes on ports 3000, 5000, and 10000-10010 before starting
-for port in 3000 5000 $(seq 10000 10010); do
+# Clean up any stale Visulate processes on ports 3000, 5000, and 10000-10012 before starting
+for port in 3000 5000 $(seq 10000 10012); do
     if command -v fuser >/dev/null 2>&1 && fuser $port/tcp >/dev/null 2>&1; then
         pids=$(fuser $port/tcp 2>/dev/null)
         is_visulate=false
@@ -211,7 +211,7 @@ echo "Services started."
 echo "API Server: http://localhost:3000"
 echo "Query Engine: http://localhost:5000"
 if [ ! -z "$GOOGLE_AI_KEY" ] || [ "$GOOGLE_GENAI_USE_VERTEXAI" = "true" ]; then
-    echo "Agents: ports 10000-10010"
+    echo "Agents: ports 10000-10012"
 fi
 echo "Press Ctrl+C to stop all services."
 

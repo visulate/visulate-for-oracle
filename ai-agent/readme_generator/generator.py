@@ -524,7 +524,8 @@ Your task is to create, validate, or update the `README.md` file for the directo
 """
 
     try:
-        model_name = os.getenv("MODEL", "gemini-flash-latest")
+        from common.config import get_ai_model
+        model_name = get_ai_model()
         response = await asyncio.to_thread(
             genai_client.models.generate_content,
             model=model_name,
@@ -656,14 +657,15 @@ async def run_bottom_up_readme_generation(
         if os.path.exists(target_readme) and os.path.commonpath([repo_path, target_real]) != repo_path:
             raise ValueError(f"Refusing to write to target outside repository: {target_readme}")
 
-        os.makedirs(os.path.dirname(target_readme), exist_ok=True)
-
-        with open(target_readme, "w", encoding="utf-8") as f:
-            f.write(content)
-            f.flush()
-            os.fsync(f.fileno())
-
         rel_readme_path = os.path.relpath(target_readme, repo_path).replace("\\", "/")
+        from common.file_changes import write_text_tracked
+        write_text_tracked(
+            target_readme,
+            content,
+            repo=os.path.basename(os.path.normpath(repo_path)),
+            rel_path=rel_readme_path,
+            fsync=True,
+        )
         if dir_info['has_existing_readme']:
             updated_files.append(rel_readme_path)
             action = "updated"

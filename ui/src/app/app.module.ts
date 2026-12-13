@@ -76,6 +76,7 @@ import { GitStatusDialogComponent } from './components/git-status-dialog/git-sta
 import { GitRemoteDialogComponent } from './components/git-remote-dialog/git-remote-dialog.component';
 import { GitAssociationsDialogComponent } from './components/git-associations-dialog/git-associations-dialog.component';
 import { CopyToRepoDialogComponent } from './components/copy-to-repo-dialog/copy-to-repo-dialog.component';
+import { ModernizationProgramComponent } from './components/modernization-program/modernization-program.component';
 import { MonacoComponent } from './components/monaco/monaco.component';
 import { RouteReuseStrategy } from '@angular/router';
 import { CustomRouteReuseStrategy } from './custom-route-reuse-strategy';
@@ -106,6 +107,7 @@ import { RestService } from './services/rest.service';
     GitRemoteDialogComponent,
     GitAssociationsDialogComponent,
     CopyToRepoDialogComponent,
+    ModernizationProgramComponent,
     MonacoComponent,
     BreadcrumbsComponent,
     RegistrationHelperComponent

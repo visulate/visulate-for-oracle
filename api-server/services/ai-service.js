@@ -19,6 +19,7 @@ const dbConfig = require('../config/database.js');
 const dbService = require('./database.js');
 const { getObjectDetails } = require('./controller.js');
 const { compareEntities } = require('./compare-service.js');
+const modernizationService = require('./modernizationService.js');
 const templateEngine = require('./template-engine');
 const axios = require('axios');
 const oracledb = require('oracledb');
@@ -205,10 +206,19 @@ async function generativeAIInternal(args, res) {
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
 
-    // Forward the X-Session-ID header from the agent response to the client
+    // Forward the X-Session-ID, X-Job-ID, and X-Auto-Background-After headers from the agent response to the client
+    res.setHeader('Access-Control-Expose-Headers', 'X-Session-ID, X-Job-ID, X-Auto-Background-After');
     const sessionId = response.headers['x-session-id'];
     if (sessionId) {
       res.setHeader('X-Session-ID', sessionId);
+    }
+    const jobId = response.headers['x-job-id'];
+    if (jobId) {
+      res.setHeader('X-Job-ID', jobId);
+    }
+    const autoBgAfter = response.headers['x-auto-background-after'];
+    if (autoBgAfter) {
+      res.setHeader('X-Auto-Background-After', autoBgAfter);
     }
 
     // Propagate client disconnection to the agent
@@ -271,12 +281,37 @@ async function generativeAIInternal(args, res) {
  */
 async function generativeAI(req, res, next) {
   try {
+    const gitMode = (process.env.GIT_MODE || 'local').toLowerCase();
     const userContext = req.userContext || (req.user ? { username: req.user.username || req.user.id || req.user.sub || req.user } : null);
-    if (userContext && userContext.username) {
-      if (typeof req.body.context === 'object' && req.body.context !== null && !Array.isArray(req.body.context)) {
-        if (!req.body.context.username) {
-          req.body.context.username = userContext.username;
+    if (typeof req.body.context === 'string' && req.body.context.trim()) {
+      try {
+        const parsedCtx = JSON.parse(req.body.context);
+        if (parsedCtx && typeof parsedCtx === 'object' && !Array.isArray(parsedCtx)) {
+          req.body.context = parsedCtx;
         }
+      } catch (_) {
+        // Leave non-JSON string context as-is; server-mode username enforcement still applies below
+      }
+    }
+    const hasContextObj = typeof req.body.context === 'object' && req.body.context !== null && !Array.isArray(req.body.context);
+
+    if (gitMode === 'server') {
+      // In server mode, never allow the client payload to spoof another user's identity
+      const verifiedUsername = userContext && userContext.username ? userContext.username : null;
+      if (verifiedUsername) {
+        req.body.username = verifiedUsername;
+        if (hasContextObj) {
+          req.body.context.username = verifiedUsername;
+        }
+      } else {
+        delete req.body.username;
+        if (hasContextObj) {
+          delete req.body.context.username;
+        }
+      }
+    } else if (userContext && userContext.username) {
+      if (hasContextObj && !req.body.context.username) {
+        req.body.context.username = userContext.username;
       }
       if (!req.body.username) {
         req.body.username = userContext.username;
@@ -294,6 +329,59 @@ async function generativeAI(req, res, next) {
   }
 }
 module.exports.generativeAI = generativeAI;
+
+function getRootAgentBaseUrl() {
+  const configured = process.env.VISULATE_AGENT_URL || 'http://ai-agent:10000/agent/generate';
+  try {
+    const parsed = new URL(configured);
+    return `${parsed.protocol}//${parsed.host}`;
+  } catch (_) {
+    return 'http://ai-agent:10000';
+  }
+}
+
+async function proxyAiJobRequest(req, res, method, suffix = '') {
+  const jobId = String(req.params.jobId || '').trim();
+  if (!/^[a-zA-Z0-9_-]{8,128}$/.test(jobId)) {
+    return res.status(400).json({ error: 'Invalid job ID' });
+  }
+  const baseUrl = getRootAgentBaseUrl();
+  const targetUrl = `${baseUrl}/agent/jobs/${encodeURIComponent(jobId)}${suffix}`;
+  const headers = {};
+  const requester = req.userContext?.username || req.user?.username || req.user?.id || req.user?.sub || null;
+  if (requester) {
+    headers['X-Visulate-User'] = String(requester);
+  }
+  try {
+    const response = await axios({
+      method,
+      url: targetUrl,
+      params: req.query,
+      headers,
+      timeout: 15000,
+      validateStatus: () => true
+    });
+    res.status(response.status).json(response.data);
+  } catch (err) {
+    logger.log('error', `AI job proxy failed (${method} ${targetUrl}): ${err.message}`);
+    res.status(503).json({ error: `Unable to reach AI agent service: ${err.message}` });
+  }
+}
+
+async function getAiJobStatus(req, res) {
+  return proxyAiJobRequest(req, res, 'get', '');
+}
+module.exports.getAiJobStatus = getAiJobStatus;
+
+async function detachAiJob(req, res) {
+  return proxyAiJobRequest(req, res, 'post', '/detach');
+}
+module.exports.detachAiJob = detachAiJob;
+
+async function cancelAiJob(req, res) {
+  return proxyAiJobRequest(req, res, 'post', '/cancel');
+}
+module.exports.cancelAiJob = cancelAiJob;
 
 
 /**
@@ -1052,7 +1140,7 @@ setInterval(() => {
   }
 
   logger.log('debug', `After cleanup - Sessions: ${Object.keys(mcpSessions).length}, SSE connections: ${sseConnections.size}`);
-}, 2 * 60 * 1000); // Run every 2 minutes
+}, 2 * 60 * 1000).unref(); // Run every 2 minutes without blocking graceful exit
 
 // Function to check and enforce connection limits
 function enforceConnectionLimits() {
@@ -1418,6 +1506,31 @@ function createMcpServer() {
             { type: 'text', text: JSON.stringify({ error: error.message, type: 'compareEntitiesError' }, null, 2) }
           ]
         };
+      }
+    },
+  );
+
+  server.tool(
+    'getSchemaMigrationMetadata',
+    'Collect deterministic schema migration metadata (objects, columns, table row counts & sizes, invalid objects, DB links, and missing comment count) for a database schema.',
+    {
+      db: z.string().describe("Database endpoint identifier (e.g., pdb22)."),
+      owner: z.string().describe("Schema owner to inspect (e.g., RNTMGR2).")
+    },
+    async ({ db, owner }) => {
+      try {
+        const result = await modernizationService.collectSchemaMigrationSummary(db, owner);
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify(result, null, 2)
+            }
+          ]
+        };
+      } catch (error) {
+        logger.log('error', `MCP getSchemaMigrationMetadata tool failed: ${error.message}`);
+        return { content: [{ type: 'text', text: JSON.stringify({ error: error.message }, null, 2) }] };
       }
     },
   );

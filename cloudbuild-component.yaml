@@ -13,7 +13,7 @@ steps:
 # 2. Build Image
 - name: 'gcr.io/cloud-builders/docker'
   id: 'build-component'
-  args: ['build', '-t', 'gcr.io/$PROJECT_ID/$_APP_NAME$_IMAGE_SUFFIX:$_VERSION', '.']
+  args: ['build', '--pull', '-t', 'gcr.io/$PROJECT_ID/$_APP_NAME$_IMAGE_SUFFIX:$_VERSION', '.']
   dir: '$_DIR'
 
 # 3. Push Image

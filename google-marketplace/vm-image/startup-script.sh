@@ -10,7 +10,8 @@ VERSION="3.0"
 # Pull the Docker container images
 # These may fail if the VM has no public IP, but the script will continue
 # if the images were pre-installed in the VM image.
-docker pull docker/compose:latest || echo "Warning: Failed to pull docker/compose"
+# Use official docker:cli (Compose V2) instead of deprecated EOL docker/compose:latest
+docker pull docker:cli || echo "Warning: Failed to pull docker:cli"
 docker pull ${IMAGE_REPO}/visulate-for-oracle:${VERSION} || echo "Warning: Failed to pull visapi"
 docker pull ${IMAGE_REPO}/visulate-for-oracle/ui:${VERSION} || echo "Warning: Failed to pull visui"
 docker pull ${IMAGE_REPO}/visulate-for-oracle/sql:${VERSION} || echo "Warning: Failed to pull vissql"
@@ -114,7 +115,9 @@ services:
       - GOOGLE_API_KEY=\${GOOGLE_API_KEY:-\${GOOGLE_AI_KEY}}
       - GOOGLE_GENAI_USE_VERTEXAI=\${GOOGLE_GENAI_USE_VERTEXAI:-false}
       - GOOGLE_CLOUD_PROJECT=\${GOOGLE_CLOUD_PROJECT}
-      - GOOGLE_CLOUD_LOCATION=\${GOOGLE_CLOUD_LOCATION:-us-central1}
+      - GOOGLE_CLOUD_LOCATION=\${GOOGLE_CLOUD_LOCATION:-us}
+      - VISULATE_AI_MODEL=\${VISULATE_AI_MODEL:-}
+      - GEMINI_MODEL=\${GEMINI_MODEL:-}
       - CORS_ORIGIN_WHITELIST=\${CORS_ORIGIN_WHITELIST}
       - VISULATE_AGENT_URL=http://ai-agent:10000/agent/generate
       - COMMENT_GENERATOR_URL=http://ai-agent:10003/agent/generate
@@ -177,7 +180,7 @@ services:
       - vissql
       - visapi
     expose:
-      - "10000-10010"
+      - "10000-10012"
     volumes:
       - visulate-downloads:/app/downloads
       - ./repos:/app/repos
@@ -186,7 +189,9 @@ services:
       - GOOGLE_API_KEY=\${GOOGLE_API_KEY:-\${GOOGLE_AI_KEY}}
       - GOOGLE_GENAI_USE_VERTEXAI=\${GOOGLE_GENAI_USE_VERTEXAI:-false}
       - GOOGLE_CLOUD_PROJECT=\${GOOGLE_CLOUD_PROJECT}
-      - GOOGLE_CLOUD_LOCATION=\${GOOGLE_CLOUD_LOCATION:-us-central1}
+      - GOOGLE_CLOUD_LOCATION=\${GOOGLE_CLOUD_LOCATION:-us}
+      - VISULATE_AI_MODEL=\${VISULATE_AI_MODEL:-}
+      - GEMINI_MODEL=\${GEMINI_MODEL:-}
       - GOOGLE_APPLICATION_CREDENTIALS=\${GOOGLE_APPLICATION_CREDENTIALS}
       - GIT_REPOS_DIR=/app/repos
       - GIT_MODE=local
@@ -227,7 +232,9 @@ docker run --rm \
   -e GOOGLE_CLOUD_PROJECT \
   -e GOOGLE_CLOUD_LOCATION \
   -e GOOGLE_APPLICATION_CREDENTIALS \
-  docker/compose:latest "$@"
+  -e VISULATE_AI_MODEL \
+  -e GEMINI_MODEL \
+  docker:cli compose "$@"
 SCRIPT
   chmod +x /home/visulate/docker-compose.sh
 fi
@@ -236,7 +243,7 @@ fi
 if [ ! -f /home/visulate/update-visulate.sh ]; then
   cat << SCRIPT > /home/visulate/update-visulate.sh
 #!/bin/bash
-docker pull docker/compose:latest
+docker pull docker:cli
 docker pull ${IMAGE_REPO}/visulate-for-oracle:${VERSION}
 docker pull ${IMAGE_REPO}/visulate-for-oracle/ui:${VERSION}
 docker pull ${IMAGE_REPO}/visulate-for-oracle/sql:${VERSION}

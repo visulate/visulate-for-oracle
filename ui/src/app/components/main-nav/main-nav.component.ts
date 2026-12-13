@@ -17,7 +17,7 @@ import { Component, OnInit, OnDestroy, ChangeDetectorRef, ChangeDetectionStrateg
 import { MatSidenav } from '@angular/material/sidenav';
 import { MediaMatcher } from '@angular/cdk/layout';
 import { Subject, combineLatest } from 'rxjs';
-import { takeUntil, filter } from 'rxjs/operators';
+import { takeUntil, filter, distinctUntilChanged } from 'rxjs/operators';
 import { ActivatedRoute, Router, NavigationEnd } from '@angular/router';
 import { StateService } from '../../services/state.service';
 import { RestService } from '../../services/rest.service';
@@ -43,6 +43,7 @@ export class MainNavComponent implements OnInit, OnDestroy {
   public enableGitIntegration = environment.enableGitIntegration;
   public workbenchToolbar$ = this.state.workbenchToolbar$;
   public workbenchSidenav$ = this.state.workbenchSidenav$;
+  public isRefreshingDatabase$ = this.state.isRefreshingDatabase$;
 
   constructor(
     media: MediaMatcher,
@@ -65,7 +66,16 @@ export class MainNavComponent implements OnInit, OnDestroy {
     combineLatest([
       this.route.paramMap,
       this.route.queryParamMap,
-      this.state.endpoints$.pipe(filter(e => e.databases.length > 0 || !!e.errorMessage))
+      this.state.endpoints$.pipe(
+        filter(e => e.databases.length > 0 || !!e.errorMessage),
+        distinctUntilChanged((a, b) =>
+          a === b || (
+            a.errorMessage === b.errorMessage &&
+            a.databases.length === b.databases.length &&
+            a.databases.every((db, i) => db.endpoint === b.databases[i]?.endpoint)
+          )
+        )
+      )
     ]).pipe(takeUntil(this.unsubscribe$))
       .subscribe(([params, queryParams, endpoints]) => {
         const context = this.state.getCurrentContext();
@@ -268,6 +278,10 @@ export class MainNavComponent implements OnInit, OnDestroy {
       }
     }
     return params;
+  }
+
+  refreshDatabase(): void {
+    this.state.triggerDatabaseRefresh();
   }
 
   expandAll() {

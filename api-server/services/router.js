@@ -21,6 +21,7 @@ const aiService = require('./ai-service.js');
 const downloadService = require('./download-service.js');
 const gitService = require('./gitService.js');
 const dependencyIndexer = require('./dependencyIndexer.js');
+const modernizationService = require('./modernizationService.js');
 const dbConfig = require('../config/database.js');
 router.use(express.json());
 
@@ -217,7 +218,7 @@ router.use('/api/git', (req, res, next) => {
     if (!principal) {
       return res.status(401).json({ error: 'Authentication required for server-mode git operations' });
     }
-    if (!/^[a-zA-Z0-9._-]+$/.test(principal)) {
+    if (!gitService.isValidServerPrincipal(principal)) {
       return res.status(400).json({ error: 'Invalid authenticated user identity' });
     }
   }
@@ -234,7 +235,10 @@ router.use('/api/git', (req, res, next) => {
 
 function handleGitError(res, err) {
   const msg = err && err.message ? err.message : String(err || 'Unknown error');
-  if (err && err.code === 'EEXIST') {
+  if (err && (err.code === 'EEXIST' || err.code === 'ECONFLICT')) {
+    return res.status(409).json({ error: msg });
+  }
+  if (/uncommitted changes|already exists/i.test(msg)) {
     return res.status(409).json({ error: msg });
   }
   if (msg.includes('Invalid') || msg.includes('required') || msg.includes('unsafe') || msg.includes('not configured') || msg.includes('No files selected') || msg.includes('Cannot associate')) {
@@ -547,11 +551,24 @@ router.route('/api/git/branches')
 router.route('/api/git/checkout')
   .post(async (req, res) => {
     try {
-      const { projectId = 'default-project', branchName, createIfMissing = false } = req.body;
+      const {
+        projectId = 'default-project',
+        branchName,
+        createIfMissing = false,
+        baseBranch = null,
+        pullRebase = false,
+        remote = 'origin'
+      } = req.body;
       if (!branchName) {
         return res.status(400).json({ error: 'branchName is required' });
       }
-      const result = await gitService.switchBranch(projectId, branchName, createIfMissing, req.userContext);
+      const result = await gitService.switchBranch(
+        projectId,
+        branchName,
+        createIfMissing,
+        req.userContext,
+        { baseBranch, pullRebase: Boolean(pullRebase), remote, authContext: req.authContext }
+      );
       res.json(result);
     } catch (err) {
       handleGitError(res, err);
@@ -628,6 +645,122 @@ router.route('/api/git/code-dependencies')
     }
   });
 
+// Migration & Modernization Project Routes (Git-backed multi-phase programs + metadata collectors)
+router.route('/api/modernization/schema-metadata/:db/:owner')
+  .get(async (req, res) => {
+    try {
+      const data = await modernizationService.collectSchemaMigrationMetadata(req.params.db, req.params.owner);
+      res.json(data);
+    } catch (err) {
+      handleGitError(res, err);
+    }
+  });
+
+router.route('/api/modernization/table-metadata/:db/:owner/:table')
+  .get(async (req, res) => {
+    try {
+      const data = await modernizationService.collectTableMigrationMetadata(
+        req.params.db,
+        req.params.owner,
+        req.params.table
+      );
+      res.json(data);
+    } catch (err) {
+      handleGitError(res, err);
+    }
+  });
+
+router.use('/api/modernization/programs', checkGitFeatureEnabled, (req, res, next) => {
+  const gitMode = (process.env.GIT_MODE || 'local').toLowerCase();
+  const principal = req.user?.username || req.user?.id || req.user?.sub
+    || getConfiguredPrincipal(req)
+    || null;
+  if (gitMode === 'server') {
+    if (!principal) {
+      return res.status(401).json({ error: 'Authentication required for server-mode modernization operations' });
+    }
+    if (!gitService.isValidServerPrincipal(principal)) {
+      return res.status(400).json({ error: 'Invalid authenticated user identity' });
+    }
+  }
+  req.userContext = { username: principal };
+  next();
+});
+
+router.route('/api/modernization/programs')
+  .get(async (req, res) => {
+    try {
+      const result = await modernizationService.listPrograms(req.userContext);
+      res.json(result);
+    } catch (err) {
+      handleGitError(res, err);
+    }
+  })
+  .post(async (req, res) => {
+    try {
+      const created = await modernizationService.createProgram(req.body || {}, req.userContext);
+      res.status(201).json(created);
+    } catch (err) {
+      handleGitError(res, err);
+    }
+  });
+
+router.route('/api/modernization/programs/:repo/:slug')
+  .get(async (req, res) => {
+    try {
+      const result = await modernizationService.getProgram(req.params.repo, req.params.slug, req.userContext);
+      res.json(result);
+    } catch (err) {
+      handleGitError(res, err);
+    }
+  })
+  .patch(async (req, res) => {
+    try {
+      const updated = await modernizationService.updateProgram(
+        req.params.repo,
+        req.params.slug,
+        req.body || {},
+        req.userContext
+      );
+      res.json(updated);
+    } catch (err) {
+      handleGitError(res, err);
+    }
+  })
+  .delete(async (req, res) => {
+    try {
+      const result = await modernizationService.deleteProgram(req.params.repo, req.params.slug, req.userContext);
+      res.json(result);
+    } catch (err) {
+      handleGitError(res, err);
+    }
+  });
+
+router.route('/api/modernization/programs/:repo/:slug/checkout-branch')
+  .post(async (req, res) => {
+    try {
+      const result = await modernizationService.checkoutProjectBranch(req.params.repo, req.params.slug, req.userContext);
+      res.json(result);
+    } catch (err) {
+      handleGitError(res, err);
+    }
+  });
+
+router.route('/api/modernization/programs/:repo/:slug/work-packages/:wpId/branch')
+  .post(async (req, res) => {
+    try {
+      const result = await modernizationService.checkoutWorkPackageBranch(
+        req.params.repo,
+        req.params.slug,
+        req.params.wpId,
+        req.userContext
+      );
+      res.json(result);
+    } catch (err) {
+      handleGitError(res, err);
+    }
+  });
+
 router.route('/api/:db')
   .get(controller.getDbDetails);
 
@@ -657,16 +790,49 @@ router.route('/api/collection/:db')
   .post(validate({ body: collectionSchema }), controller.getCollection);
 
 
+const attachAiUserContext = (req, res, next) => {
+  const gitMode = (process.env.GIT_MODE || 'local').toLowerCase();
+  const trustedPrincipal = req.user?.username || req.user?.id || req.user?.sub
+    || getConfiguredPrincipal(req)
+    || null;
+
+  if (gitMode === 'server') {
+    if (trustedPrincipal && !gitService.isValidServerPrincipal(trustedPrincipal)) {
+      return res.status(400).json({ error: 'Invalid authenticated user identity' });
+    }
+    req.userContext = { username: trustedPrincipal };
+    return next();
+  }
+
+  const principal = trustedPrincipal
+    || req.headers['x-git-user']
+    || null;
+  req.userContext = { username: principal };
+  next();
+};
+
+const requireAiServerAuth = (req, res, next) => {
+  const gitMode = (process.env.GIT_MODE || 'local').toLowerCase();
+  if (gitMode === 'server' && !req.userContext?.username) {
+    return res.status(401).json({ error: 'Authentication required for server-mode AI job operations' });
+  }
+  next();
+};
+
 router.route('/ai')
   .get(aiService.aiEnabled)
-  .post(validate({ body: aiBodySchema }), (req, res, next) => {
-    const principal = req.user?.username || req.user?.id || req.user?.sub
-      || getConfiguredPrincipal(req)
-      || req.headers['x-git-user']
-      || null;
-    req.userContext = { username: principal };
+  .post(validate({ body: aiBodySchema }), attachAiUserContext, requireAiServerAuth, (req, res, next) => {
     aiService.generativeAI(req, res, next);
   });
+
+router.route('/ai/jobs/:jobId')
+  .get(attachAiUserContext, requireAiServerAuth, aiService.getAiJobStatus);
+
+router.route('/ai/jobs/:jobId/detach')
+  .post(attachAiUserContext, requireAiServerAuth, aiService.detachAiJob);
+
+router.route('/ai/jobs/:jobId/cancel')
+  .post(attachAiUserContext, requireAiServerAuth, aiService.cancelAiJob);
 
 router.route('/mcp')
   .get(aiService.handleMcpRequest)

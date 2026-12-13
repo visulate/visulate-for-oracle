@@ -13,43 +13,43 @@ steps:
 # 2. Build Images in Parallel
 - name: 'gcr.io/cloud-builders/docker'
   id: 'build-api'
-  args: ['build', '-t', 'gcr.io/$PROJECT_ID/$_APP_NAME:$_VERSION', '.']
+  args: ['build', '--pull', '-t', 'gcr.io/$PROJECT_ID/$_APP_NAME:$_VERSION', '.']
   dir: 'api-server'
   waitFor: ['-']
 
 - name: 'gcr.io/cloud-builders/docker'
   id: 'build-ui'
-  args: ['build', '-t', 'gcr.io/$PROJECT_ID/$_APP_NAME/ui:$_VERSION', '.']
+  args: ['build', '--pull', '-t', 'gcr.io/$PROJECT_ID/$_APP_NAME/ui:$_VERSION', '.']
   dir: 'ui'
   waitFor: ['-']
 
 - name: 'gcr.io/cloud-builders/docker'
   id: 'build-sql'
-  args: ['build', '-t', 'gcr.io/$PROJECT_ID/$_APP_NAME/sql:$_VERSION', '.']
+  args: ['build', '--pull', '-t', 'gcr.io/$PROJECT_ID/$_APP_NAME/sql:$_VERSION', '.']
   dir: 'query-engine'
   waitFor: ['-']
 
 - name: 'gcr.io/cloud-builders/docker'
   id: 'build-proxy'
-  args: ['build', '-t', 'gcr.io/$PROJECT_ID/$_APP_NAME/proxy:$_VERSION', '.']
+  args: ['build', '--pull', '-t', 'gcr.io/$PROJECT_ID/$_APP_NAME/proxy:$_VERSION', '.']
   dir: 'proxy-config'
   waitFor: ['-']
 
 - name: 'gcr.io/cloud-builders/docker'
   id: 'build-util'
-  args: ['build', '-t', 'gcr.io/$PROJECT_ID/$_APP_NAME/util:$_VERSION', '.']
+  args: ['build', '--pull', '-t', 'gcr.io/$PROJECT_ID/$_APP_NAME/util:$_VERSION', '.']
   dir: 'google-marketplace/util-image'
   waitFor: ['-']
 
 - name: 'gcr.io/cloud-builders/docker'
   id: 'build-tester'
-  args: ['build', '-t', 'gcr.io/$PROJECT_ID/$_APP_NAME/tester:$_VERSION', '.']
+  args: ['build', '--pull', '-t', 'gcr.io/$PROJECT_ID/$_APP_NAME/tester:$_VERSION', '.']
   dir: 'google-marketplace/apptest/tester'
   waitFor: ['-']
 
 - name: 'gcr.io/cloud-builders/docker'
   id: 'build-ai-agent'
-  args: ['build', '-t', 'gcr.io/$PROJECT_ID/$_APP_NAME/ai-agent:$_VERSION', '.']
+  args: ['build', '--pull', '-t', 'gcr.io/$PROJECT_ID/$_APP_NAME/ai-agent:$_VERSION', '.']
   dir: 'ai-agent'
   waitFor: ['-']
 

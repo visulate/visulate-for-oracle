@@ -49,8 +49,8 @@ While development and evaluation environments typically use lightweight **Google
 |                                                    [ Cloud NAT / Private Access ]
 +--------------------------------------------------------------|------------------+
                                                                v
-                                                 [ Vertex AI APIs (Regional) ]
-                                                 https://us-central1-aiplatform.googleapis.com
+                                                 [ Vertex AI APIs (US Multi-Region) ]
+                                                 https://aiplatform.us.rep.googleapis.com
 ```
 
 ---
@@ -63,7 +63,8 @@ Visulate automatically activates Vertex AI mode when the following environment v
 | :--- | :--- | :--- |
 | `GOOGLE_GENAI_USE_VERTEXAI` | Tells the Google GenAI SDK and ADK to target Vertex AI instead of Google AI Studio. | `true` |
 | `GOOGLE_CLOUD_PROJECT` | The Google Cloud Project ID where Vertex AI is enabled. | `my-assured-project-id` |
-| `GOOGLE_CLOUD_LOCATION` | The region where model inference runs. Must match the Assured Workload boundary. | `us-central1` or `us-east4` |
+| `GOOGLE_CLOUD_LOCATION` | The Vertex AI location where model inference runs. Defaults to the US multi-region `us` (`aiplatform.us.rep.googleapis.com`), which keeps inference within the US data boundary and supports `gemini-4-neon` (individual US regional endpoints like `us-east4` are not supported). | `us` |
+| `VISULATE_AI_MODEL` | *(Optional)* Overrides the default Vertex AI model (`gemini-4-neon`). | `gemini-4-neon` |
 | `GOOGLE_APPLICATION_CREDENTIALS` | *(Optional)* Path to a service account JSON file if running outside GCP. On GCE, leave unset so ADC automatically discovers the VM service account via the metadata server. | *(Unset)* |
 
 When `GOOGLE_GENAI_USE_VERTEXAI=true` is set:
@@ -236,7 +237,9 @@ services:
     environment:
       - GOOGLE_GENAI_USE_VERTEXAI=\${GOOGLE_GENAI_USE_VERTEXAI:-false}
       - GOOGLE_CLOUD_PROJECT=\${GOOGLE_CLOUD_PROJECT}
-      - GOOGLE_CLOUD_LOCATION=\${GOOGLE_CLOUD_LOCATION:-us-central1}
+      - GOOGLE_CLOUD_LOCATION=\${GOOGLE_CLOUD_LOCATION:-us}
+      - VISULATE_AI_MODEL=\${VISULATE_AI_MODEL:-}
+      - GEMINI_MODEL=\${GEMINI_MODEL:-}
       - CORS_ORIGIN_WHITELIST=\${CORS_ORIGIN_WHITELIST}
       - VISULATE_AGENT_URL=http://ai-agent:10000/agent/generate
     networks:
@@ -275,14 +278,16 @@ services:
       - vissql
       - visapi
     expose:
-      - "10000-10010"
+      - "10000-10012"
     volumes:
       - /home/visulate/downloads:/app/downloads
       - /home/visulate/repos:/app/repos
     environment:
       - GOOGLE_GENAI_USE_VERTEXAI=\${GOOGLE_GENAI_USE_VERTEXAI:-false}
       - GOOGLE_CLOUD_PROJECT=\${GOOGLE_CLOUD_PROJECT}
-      - GOOGLE_CLOUD_LOCATION=\${GOOGLE_CLOUD_LOCATION:-us-central1}
+      - GOOGLE_CLOUD_LOCATION=\${GOOGLE_CLOUD_LOCATION:-us}
+      - VISULATE_AI_MODEL=\${VISULATE_AI_MODEL:-}
+      - GEMINI_MODEL=\${GEMINI_MODEL:-}
       - VISULATE_BASE=http://reverseproxy
     networks:
       - visulate_network
@@ -321,12 +326,12 @@ In the interactive SSH session, export the project and location chosen in Step 1
 ```bash
 # Define variables inside the remote SSH session
 export PROJECT_ID="my-assured-project"
-export REGION="us-central1"
+export VERTEX_AI_LOCATION="us"
 
 sudo tee -a /home/visulate/.env << EOF
 GOOGLE_GENAI_USE_VERTEXAI=true
 GOOGLE_CLOUD_PROJECT=${PROJECT_ID}
-GOOGLE_CLOUD_LOCATION=${REGION}
+GOOGLE_CLOUD_LOCATION=${VERTEX_AI_LOCATION}
 EOF
 
 # Recreate containers to apply the updated environment variables
@@ -600,7 +605,7 @@ resource "google_compute_instance" "visulate_vm" {
     cat << ENV > /home/visulate/.env
     GOOGLE_GENAI_USE_VERTEXAI=true
     GOOGLE_CLOUD_PROJECT=${var.project_id}
-    GOOGLE_CLOUD_LOCATION=${var.region}
+    GOOGLE_CLOUD_LOCATION=${var.vertex_ai_location}
     ENV
 
     # 4. Compose stack
@@ -625,7 +630,8 @@ resource "google_compute_instance" "visulate_vm" {
         environment:
           - GOOGLE_GENAI_USE_VERTEXAI=true
           - GOOGLE_CLOUD_PROJECT=${var.project_id}
-          - GOOGLE_CLOUD_LOCATION=${var.region}
+          - GOOGLE_CLOUD_LOCATION=${var.vertex_ai_location}
+          - VISULATE_AI_MODEL=${var.visulate_ai_model}
           - VISULATE_AGENT_URL=http://ai-agent:10000/agent/generate
         networks:
           - visulate_net
@@ -652,13 +658,16 @@ resource "google_compute_instance" "visulate_vm" {
           - reverseproxy
           - vissql
           - visapi
+        expose:
+          - "10000-10012"
         volumes:
           - /home/visulate/downloads:/app/downloads
           - /home/visulate/repos:/app/repos
         environment:
           - GOOGLE_GENAI_USE_VERTEXAI=true
           - GOOGLE_CLOUD_PROJECT=${var.project_id}
-          - GOOGLE_CLOUD_LOCATION=${var.region}
+          - GOOGLE_CLOUD_LOCATION=${var.vertex_ai_location}
+          - VISULATE_AI_MODEL=${var.visulate_ai_model}
           - VISULATE_BASE=http://reverseproxy
         networks:
           - visulate_net
@@ -776,9 +785,21 @@ variable "project_id" {
 }
 
 variable "region" {
-  description = "Target GCP region (e.g. us-central1)"
+  description = "Target GCP compute region (e.g. us-central1)"
   type        = string
   default     = "us-central1"
+}
+
+variable "vertex_ai_location" {
+  description = "Vertex AI inference location (use 'us' multi-region for US data residency with gemini-4-neon)"
+  type        = string
+  default     = "us"
+}
+
+variable "visulate_ai_model" {
+  description = "Optional Vertex AI model override (empty uses default gemini-4-neon)"
+  type        = string
+  default     = ""
 }
 
 variable "domain_name" {

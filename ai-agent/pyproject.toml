@@ -22,6 +22,7 @@ classifiers = [
 dependencies = [
     "a2a-sdk==0.3.3",
     "fastmcp==3.2.4",
+    "PyJWT>=2.14.1",
     "cryptography>=46.0.7",
     "google-adk==1.28.1",
     "google-genai>=1.17.0",
@@ -35,13 +36,29 @@ dependencies = [
     "sqlalchemy[asyncio]>=2.0.0",
     "greenlet>=3.0.0",
     "aiosqlite>=0.19.0",
+    "sqlglot>=25.0.0",
 ]
 
 [project.scripts]
 visulate-agent = "root_agent.main:main"
 
 [tool.setuptools]
-packages = ["common", "root_agent", "nl2sql_agent", "comment_generator", "object_analysis_agent", "erd_agent", "schema_analysis_agent"]
+packages = [
+    "common",
+    "root_agent",
+    "nl2sql_agent",
+    "comment_generator",
+    "object_analysis_agent",
+    "erd_agent",
+    "schema_analysis_agent",
+    "invalid_objects",
+    "app_developer",
+    "test_data_generator",
+    "schema_comparison_agent",
+    "readme_generator",
+    "migration_agent",
+    "review_agent",
+]
 
 [project.urls]
 Homepage = "https://visulate.net"

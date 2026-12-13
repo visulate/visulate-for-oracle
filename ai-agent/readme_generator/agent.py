@@ -5,7 +5,7 @@ from google.adk.agents import LlmAgent
 from google.adk.tools.function_tool import FunctionTool
 from google import genai
 
-from common.config import resolve_repo_path, ensure_memory_repo
+from common.config import ensure_vertex_ai_defaults, get_ai_model, resolve_repo_path, ensure_memory_repo
 from common.context import progress_callback_var, session_id_var, stream_callback_var, ui_context_var
 from common.tools import get_mcp_toolsets
 from common.readme_builder import update_visulate_readme
@@ -82,10 +82,10 @@ def create_generate_all_readmes_tool() -> FunctionTool:
             if not repo_path or not os.path.exists(repo_path):
                 return f"Error: Repository workspace '{project_id}' not found. Please select a Git repository in the Application Workbench."
 
-            if os.getenv("GOOGLE_GENAI_USE_VERTEXAI", "").lower() in ("true", "1"):
+            if ensure_vertex_ai_defaults():
                 client = genai.Client()
             else:
-                api_key = os.getenv("GOOGLE_API_KEY") or os.getenv("GOOGLE_AI_KEY")
+                api_key = os.getenv("GOOGLE_API_KEY") or os.getenv("GOOGLE_AI_KEY") or os.getenv("GEMINI_API_KEY")
                 client = genai.Client(api_key=api_key) if api_key else None
 
             result = await run_bottom_up_readme_generation(
@@ -191,10 +191,10 @@ def create_validate_directory_tool() -> FunctionTool:
             if not repo_path or not os.path.exists(repo_path):
                 return f"Error: Repository workspace '{project_id}' not found."
 
-            if os.getenv("GOOGLE_GENAI_USE_VERTEXAI", "").lower() in ("true", "1"):
+            if ensure_vertex_ai_defaults():
                 client = genai.Client()
             else:
-                api_key = os.getenv("GOOGLE_API_KEY") or os.getenv("GOOGLE_AI_KEY")
+                api_key = os.getenv("GOOGLE_API_KEY") or os.getenv("GOOGLE_AI_KEY") or os.getenv("GEMINI_API_KEY")
                 client = genai.Client(api_key=api_key) if api_key else None
 
             # Get directory info
@@ -226,13 +226,9 @@ def create_validate_directory_tool() -> FunctionTool:
             if os.path.exists(target_readme) and os.path.commonpath([repo_path, target_real]) != repo_path:
                 raise ValueError(f"Refusing to write to target outside repository: {target_readme}")
 
-            os.makedirs(os.path.dirname(target_readme), exist_ok=True)
-            with open(target_readme, "w", encoding="utf-8") as f:
-                f.write(content)
-                f.flush()
-                os.fsync(f.fileno())
-
             rel_readme = os.path.relpath(target_readme, repo_path).replace("\\", "/")
+            from common.file_changes import write_text_tracked
+            write_text_tracked(target_readme, content, repo=project_id, rel_path=rel_readme, fsync=True)
             action = "Updated" if target_info['has_existing_readme'] else "Created"
 
             return f"### {action} README.md\n- Path: [`{rel_readme}`](/workbench?file={rel_readme})\n- Summary: {summary}"
@@ -315,7 +311,7 @@ def create_readme_generator_agent() -> LlmAgent:
     scan_tool = create_scan_readme_status_tool()
 
     return LlmAgent(
-        model="gemini-flash-latest",
+        model=get_ai_model(),
         name="readme_generator_agent",
         description="Specialized agent for creating, validating, and updating codebase README files using bottom-up traversal and indexed database dependency knowledge",
         instruction=SYSTEM_INSTRUCTION,

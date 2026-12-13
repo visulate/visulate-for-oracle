@@ -1,6 +1,7 @@
 import os
 import json
 import logging
+import uuid
 from datetime import datetime
 from typing import Tuple, List, Dict, Any, Optional
 
@@ -84,7 +85,6 @@ def build_visulate_readme_content(visulate_dir: str, notes: str = "") -> str:
         "| `<db>/remediation/` | Diagnostic root-cause reports and SQL remediation scripts for invalid database objects. |",
         "| `<db>/test-data/` | Generated test data suites (SQL inserts, CSV, and SQL*Loader CTL/DAT files). |",
         "| `<db>/reports/` | Schema comparison and impact analysis reports. |",
-        "| `<db>/ora2pg/` | Ora2Pg migration configurations, assessments, and generated PostgreSQL scripts. |",
         "",
         "---",
         ""
@@ -262,16 +262,6 @@ def build_visulate_readme_content(visulate_dir: str, notes: str = "") -> str:
                         else:
                             artifact_lines.append(f"  - [`{se}`]({db}/test-data/{se})")
 
-            # Check ora2pg migration projects
-            ora2pg_dir = os.path.join(db_path, "ora2pg")
-            if os.path.exists(ora2pg_dir):
-                proj_entries = sorted([p for p in os.listdir(ora2pg_dir) if not p.startswith(".")])
-                if proj_entries:
-                    has_artifacts = True
-                    artifact_lines.append("- **Ora2Pg Migration Projects (`ora2pg/`)**")
-                    for pe in proj_entries:
-                        artifact_lines.append(f"  - Project `{pe}`")
-
             if has_artifacts:
                 md.append("#### Generated Artifacts")
                 md.extend(artifact_lines)
@@ -303,9 +293,10 @@ def update_visulate_readme(repo_path: str, notes: str = "") -> str:
 
     content = build_visulate_readme_content(target_dir, notes=notes)
     readme_path = os.path.join(target_dir, "README.md")
-
-    with open(readme_path, "w", encoding="utf-8") as f:
+    tmp_path = os.path.join(target_dir, f".README.md.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    with open(tmp_path, "w", encoding="utf-8") as f:
         f.write(content)
+    os.replace(tmp_path, readme_path)
 
     rel_path = os.path.relpath(readme_path, repo_path)
     logger.info(f"Updated {rel_path} in {repo_path}")

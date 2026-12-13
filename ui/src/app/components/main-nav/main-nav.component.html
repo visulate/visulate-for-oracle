@@ -23,6 +23,10 @@
     @if (activeTab === 'application') {
       <ng-container *ngTemplateOutlet="workbenchToolbar$ | async"></ng-container>
     } @else {
+    <button mat-icon-button matTooltip="Refresh Database Metadata (preserves AI context)" aria-label="Refresh Database"
+      [disabled]="(isRefreshingDatabase$ | async) === true" (click)="refreshDatabase()">
+      <mat-icon [class.spin-refresh]="(isRefreshingDatabase$ | async) === true">refresh</mat-icon>
+    </button>
     <button mat-icon-button matTooltip="Expand All" aria-label="Expand All" (click)="expandAll()">
       <mat-icon>unfold_more</mat-icon>
     </button>

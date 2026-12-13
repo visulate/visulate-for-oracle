@@ -1,5 +1,6 @@
 import logging
 from google.adk.agents import LlmAgent
+from common.config import get_ai_model
 from common.tools import get_mcp_toolsets
 from common.context import progress_callback_var
 
@@ -46,7 +47,7 @@ def create_schema_analysis_agent() -> LlmAgent:
     progress_tool = FunctionTool(report_progress)
 
     return LlmAgent(
-        model="gemini-flash-latest",
+        model=get_ai_model(),
         name="schema_analysis_agent",
         description="Specialized agent for high-level functional analysis of database schemas",
         instruction=SYSTEM_INSTRUCTION,

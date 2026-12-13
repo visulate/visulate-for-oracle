@@ -40,6 +40,25 @@ class MockMarkdownDirective {
   @Input() data?: string;
 }
 
+@Component({
+  selector: 'app-modernization-program',
+  template: '',
+  standalone: false
+})
+class MockModernizationProgramComponent {
+  @Input() selectedDb: any;
+  @Input() selectedRepo: any;
+  @Input() memoryRepoName: any;
+  @Input() associations: any;
+  @Input() localRepos: any;
+  @Input() databaseConnections: any;
+  @Input() initialSchema: any;
+  @Output() openDocument = new EventEmitter<any>();
+  @Output() branchChanged = new EventEmitter<any>();
+  @Output() projectChanged = new EventEmitter<any>();
+  @Output() askAgent = new EventEmitter<any>();
+}
+
 describe('MonacoComponent - New File Creation', () => {
   let component: MonacoComponent;
   let fixture: ComponentFixture<MonacoComponent>;
@@ -97,7 +116,7 @@ describe('MonacoComponent - New File Creation', () => {
     } as any);
 
     await TestBed.configureTestingModule({
-      declarations: [MonacoComponent, MockChatComponent, MockMarkdownDirective],
+      declarations: [MonacoComponent, MockChatComponent, MockMarkdownDirective, MockModernizationProgramComponent],
       imports: [
         FormsModule,
         MatButtonModule,
@@ -644,12 +663,18 @@ describe('MonacoComponent - New File Creation', () => {
       expect(mockSnackBar.open).toHaveBeenCalledWith('Please select a file to explain.', 'Close', { duration: 4000 });
     });
 
-    it('should toggle AI panel wide mode', () => {
-      expect(component.aiPanelWide).toBe(false);
-      component.toggleAiPanelWidth();
-      expect(component.aiPanelWide).toBe(true);
-      component.toggleAiPanelWidth();
-      expect(component.aiPanelWide).toBe(false);
+    it('should toggle right panel hidden state and auto-unhide when showing a tab', () => {
+      expect(component.rightPanelHidden).toBe(false);
+      component.toggleRightPanelHidden();
+      expect(component.rightPanelHidden).toBe(true);
+      component.showRightPanel('ai');
+      expect(component.rightPanelHidden).toBe(false);
+      expect(component.rightPanelTab).toBe('ai');
+      component.toggleRightPanelHidden();
+      expect(component.rightPanelHidden).toBe(true);
+      component.setRightPanelTab('context');
+      expect(component.rightPanelHidden).toBe(false);
+      expect(component.rightPanelTab).toBe('context');
     });
 
     it('should trigger fullscreen on chat component when toggleFullScreenChat is called', () => {
@@ -1026,6 +1051,381 @@ describe('MonacoComponent - New File Creation', () => {
       expect(component.selectedFilePath).toBe('sql/new.sql');
       expect(component.loadWorkspaceFiles).toHaveBeenCalledWith('rental-portal', true);
       expect(component.loadFileContent).toHaveBeenCalled();
+    });
+
+    it('should open multiple documents as tabs, switch between them, and close tabs cleanly', () => {
+      spyOn(component as any, 'initMonaco');
+      mockRestService.getGitFile$.and.callFake((_repo: string, filePath: string) =>
+        of({ content: `content of ${filePath}` })
+      );
+      component.selectedRepoFolder = 'rental-portal';
+      component.projectId = 'rental-portal';
+
+      component.openFile('docs/01-requirements-sow.md', { mdMode: 'preview' });
+      expect(component.openTabs.length).toBe(1);
+      expect(component.selectedFilePath).toBe('docs/01-requirements-sow.md');
+      expect(component.mdViewMode).toBe('preview');
+
+      // Opening a second linked markdown file preserves the first tab
+      component.openFile('docs/02-designs/core-tdd.md', { mdMode: 'preview' });
+      expect(component.openTabs.length).toBe(2);
+      expect(component.selectedFilePath).toBe('docs/02-designs/core-tdd.md');
+
+      // Switch back to the first tab without refetching from disk
+      const callsBeforeSwitch = mockRestService.getGitFile$.calls.count();
+      component.activateTab(component.openTabs[0]);
+      expect(component.selectedFilePath).toBe('docs/01-requirements-sow.md');
+      expect(mockRestService.getGitFile$.calls.count()).toBe(callsBeforeSwitch);
+
+      // Close active tab -> activates remaining tab
+      component.closeTab(component.openTabs[0]);
+      expect(component.openTabs.length).toBe(1);
+      expect(component.selectedFilePath).toBe('docs/02-designs/core-tdd.md');
+
+      // Close last remaining tab -> clears editor state cleanly
+      component.closeTab(component.openTabs[0]);
+      expect(component.openTabs.length).toBe(0);
+      expect(component.selectedFilePath).toBe('');
+      expect(component.activeTabKey).toBe('');
+    });
+
+    it('should open side-by-side before/after AI diff and exit back to editor', () => {
+      spyOn(component as any, 'initMonaco');
+      component.selectedRepoFolder = 'rental-portal';
+      component.projectId = 'rental-portal';
+
+      component.openAiFileDiff({
+        id: 'chg-1',
+        repo: 'rental-portal',
+        path: 'docs/01-requirements-sow.md',
+        action: 'modified',
+        before: '# Old Heading\nOld line\n',
+        after: '# New Heading\nNew line\nAdded line\n',
+        addedLines: 3,
+        removedLines: 2,
+        timestamp: Date.now()
+      });
+
+      expect(component.viewMode).toBe('diff');
+      expect(component.activeAiDiff?.path).toBe('docs/01-requirements-sow.md');
+      expect(component.originalContent).toBe('# Old Heading\nOld line\n');
+      expect(component.modifiedContent).toBe('# New Heading\nNew line\nAdded line\n');
+      expect(component.openTabs.length).toBe(1);
+      expect(component.openTabs[0].aiDiff?.id).toBe('chg-1');
+
+      component.exitAiDiff();
+      expect(component.activeAiDiff).toBeNull();
+      expect(component.viewMode).toBe('editor');
+    });
+
+    it('should deduplicate concurrent loadMonacoScript calls to a single script tag', () => {
+      const win = window as any;
+      const origMonaco = win.monaco;
+      const origRequire = win.require;
+      const origPromise = win.__visulateMonacoLoadPromise;
+      try {
+        delete win.monaco;
+        delete win.require;
+        delete win.__visulateMonacoLoadPromise;
+        document.querySelectorAll('script[data-visulate-monaco-loader="true"]').forEach(el => el.remove());
+
+        const appendSpy = spyOn(document.body, 'appendChild').and.callFake((node: any) => node);
+        const cb1 = jasmine.createSpy('cb1');
+        const cb2 = jasmine.createSpy('cb2');
+
+        (component as any).loadMonacoScript(cb1);
+        (component as any).loadMonacoScript(cb2);
+
+        expect(appendSpy.calls.count()).toBe(1);
+      } finally {
+        win.monaco = origMonaco;
+        win.require = origRequire;
+        win.__visulateMonacoLoadPromise = origPromise;
+      }
+    });
+
+    it('should NOT auto-open .gitignore or first file when loadProjectFiles runs with no active document', () => {
+      spyOn(component as any, 'initMonaco');
+      spyOn(component, 'loadDbMapData');
+      spyOn(component, 'loadBranches');
+      spyOn(component, 'loadGitStatus');
+      mockRestService.listGitFiles$.and.returnValue(of({ files: ['.gitignore', 'README.md', 'src/app.sql'] }));
+      component.selectedRepoFolder = 'visulate-memory';
+      component.selectedFilePath = '';
+      component.openTabs = [];
+
+      component.loadProjectFiles();
+
+      expect(component.selectedFilePath).toBe('');
+      expect(component.openTabs.length).toBe(0);
+    });
+
+    it('should open a file from another repository (e.g. visulate-memory) via openFileInWorkspace without defaulting to .gitignore', () => {
+      spyOn(component as any, 'initMonaco');
+      spyOn(component, 'loadBranches');
+      spyOn(component, 'loadDbMapDataForWorkspace');
+      spyOn(component, 'loadGitStatusForWorkspace');
+      mockRestService.listGitFiles$.and.returnValue(of({
+        files: ['.gitignore', 'pdb22/memories/architect_review.md']
+      }));
+      mockRestService.getGitFile$.and.callFake((repo: string, path: string) =>
+        of({ content: `# Review from ${repo}/${path}` })
+      );
+      component.localRepos = [
+        { folderName: 'visulate', fullPath: '/repos/visulate', isGitRepo: true },
+        { folderName: 'visulate-memory', fullPath: '/repos/visulate-memory', isGitRepo: true, isMemoryRepo: true }
+      ];
+      component.selectedRepoFolder = 'visulate';
+      component.projectId = 'visulate';
+
+      component.openFileInWorkspace('visulate-memory', 'pdb22/memories/architect_review.md', 'editor', 'preview');
+
+      expect(component.selectedRepoFolder).toBe('visulate-memory');
+      expect(component.selectedFilePath).toBe('pdb22/memories/architect_review.md');
+      expect(component.mdViewMode).toBe('preview');
+      expect(component.activeFileContent).toContain('Review from visulate-memory/pdb22/memories/architect_review.md');
+      expect(component.openTabs.some(t => t.path === '.gitignore')).toBe(false);
+    });
+
+    it('should open New Branch dialog defaulted to main/master with pull --rebase and pass options to switchGitBranch$', () => {
+      const switchSpy = jasmine.createSpy('switchGitBranch$').and.returnValue(of({
+        success: true,
+        branch: 'feat/next-step',
+        baseBranch: 'main',
+        pulled: true
+      }));
+      (mockRestService as any).switchGitBranch$ = switchSpy;
+      mockDialog.open.and.returnValue({ afterClosed: () => of(true) } as any);
+      spyOn(component, 'loadBranches');
+      spyOn(component, 'loadGitStatus');
+      spyOn(component, 'loadProjectFiles');
+
+      component.selectedRepoFolder = 'rental-portal';
+      component.currentBranch = 'feat/already-merged';
+      component.availableBranches = ['feat/already-merged', 'main', 'develop'];
+      component.gitStatus = { hasRemote: true, remotes: [{ name: 'origin', url: 'https://example/repo.git' }] } as any;
+
+      // Simulate dialog confirmation setting the branch name
+      mockDialog.open.and.callFake(() => {
+        component.newBranchName = 'feat/next-step';
+        return { afterClosed: () => of(true) } as any;
+      });
+
+      component.openNewBranchDialog();
+      expect(mockDialog.open).toHaveBeenCalled();
+      expect(component.newBranchBase).toBe('main');
+      expect(component.newBranchPullRebase).toBe(true);
+      expect(switchSpy).toHaveBeenCalledWith('rental-portal', 'feat/next-step', true, {
+        baseBranch: 'main',
+        pullRebase: true,
+        remote: 'origin'
+      });
+      expect(component.currentBranch).toBe('feat/next-step');
+
+      // Also verify preview commands when branching off another branch without pull --rebase
+      component.newBranchBase = 'develop';
+      component.newBranchPullRebase = false;
+      component.newBranchName = 'feat/from-dev';
+      expect(component.newBranchPreviewCommands).toEqual([
+        'git checkout develop',
+        'git checkout -b feat/from-dev'
+      ]);
+    });
+
+    it('should mount each new Monaco editor/diffEditor on a fresh child DOM host to prevent double-Backspace (#4370)', () => {
+      const win = window as any;
+      const origMonaco = win.monaco;
+      const createdContainers: HTMLElement[] = [];
+      const createdOptions: any[] = [];
+      const container = document.createElement('div');
+      document.body.appendChild(container);
+      component.editorContainer = { nativeElement: container } as any;
+
+      try {
+        const makeEditorStub = (el: HTMLElement) => ({
+          getDomNode: () => el,
+          getContainerDomNode: () => el,
+          getValue: () => '',
+          setValue: () => {},
+          setModel: () => {},
+          onDidChangeModelContent: () => ({ dispose: () => {} }),
+          addCommand: () => {},
+          layout: () => {},
+          dispose: jasmine.createSpy('dispose'),
+          getModifiedEditor: () => ({ addCommand: () => {} })
+        });
+        win.monaco = {
+          KeyMod: { CtrlCmd: 2048 },
+          KeyCode: { KeyS: 49 },
+          Uri: { parse: (s: string) => s },
+          editor: {
+            defineTheme: () => {},
+            setTheme: () => {},
+            getModel: () => null,
+            createModel: () => ({ getValue: () => '', setValue: () => {}, dispose: () => {} }),
+            setModelLanguage: () => {},
+            getEditors: () => [],
+            getDiffEditors: () => [],
+            create: (el: HTMLElement, opts: any) => {
+              createdContainers.push(el);
+              createdOptions.push(opts);
+              return makeEditorStub(el);
+            },
+            createDiffEditor: (el: HTMLElement, opts: any) => {
+              createdContainers.push(el);
+              createdOptions.push(opts);
+              return makeEditorStub(el);
+            }
+          }
+        };
+
+        // 1. Create single editor
+        component.viewMode = 'editor';
+        (component as any).setupMonacoEditor();
+        // 2. Switch to diff editor (e.g. AI Diff)
+        component.viewMode = 'diff';
+        (component as any).setupMonacoEditor();
+        // 3. Switch back to single editor
+        component.viewMode = 'editor';
+        (component as any).setupMonacoEditor();
+
+        expect(createdContainers.length).toBe(3);
+        // Never mount directly on #editorContainer, and every recreated editor gets a distinct fresh DOM node
+        expect(createdContainers[0]).not.toBe(container);
+        expect(createdContainers[1]).not.toBe(container);
+        expect(createdContainers[2]).not.toBe(container);
+        expect(createdContainers[0]).not.toBe(createdContainers[1]);
+        expect(createdContainers[1]).not.toBe(createdContainers[2]);
+        expect(createdContainers[0]).not.toBe(createdContainers[2]);
+        // Disposed diff host node is completely detached from DOM
+        expect(container.contains(createdContainers[1])).toBe(false);
+        expect(container.contains(createdContainers[2])).toBe(true);
+        // Experimental EditContext explicitly disabled
+        expect(createdOptions.every(o => o.editContext === false)).toBe(true);
+      } finally {
+        (component as any).disposeEditors();
+        container.remove();
+        win.monaco = origMonaco;
+      }
+    });
+
+    it('should block reverting and saving truncated AI diff previews to prevent data loss', () => {
+      component.selectedRepoFolder = 'repo-a';
+      component.projectId = 'repo-a';
+      component.selectedFilePath = 'large.sql';
+      const truncatedChange = {
+        id: 'fc-trunc-1',
+        repo: 'repo-a',
+        path: 'large.sql',
+        action: 'modified' as const,
+        before: 'FULL START\n... [truncated for inline diff preview] ...',
+        after: 'MODIFIED START\n... [truncated for inline diff preview] ...',
+        addedLines: 10,
+        removedLines: 5,
+        truncated: true,
+        timestamp: Date.now()
+      };
+
+      // Open dirty tab with full content, then open truncated AI diff -> must NOT overwrite dirty tab
+      const tab = (component as any).ensureTabEntry('repo-a', 'large.sql');
+      tab.content = 'FULL UNSAVED CONTENT';
+      tab.savedContent = 'FULL SAVED CONTENT';
+      tab.isDirty = true;
+      tab.loaded = true;
+
+      component.openAiFileDiff(truncatedChange);
+      expect(tab.content).toBe('FULL UNSAVED CONTENT');
+      expect(tab.isDirty).toBe(true);
+
+      // saveDraft() must refuse to save while viewing a truncated AI diff preview
+      mockRestService.saveGitFile$.calls.reset();
+      (component as any).modifiedModel = { getValue: () => truncatedChange.after, dispose: () => {} };
+      component.saveDraft();
+      expect(mockRestService.saveGitFile$).not.toHaveBeenCalled();
+
+      // revertAiChange() must refuse to overwrite disk with a truncated before snapshot
+      component.revertAiChange(truncatedChange);
+      expect(mockRestService.saveGitFile$).not.toHaveBeenCalled();
+    });
+
+    it('should switch out of migration view when openFile is called', () => {
+      spyOn(component, 'loadFileContent');
+      component.selectedRepoFolder = 'repo-a';
+      component.viewMode = 'migration';
+
+      component.openFile('README.md');
+
+      expect(component.viewMode).toBe('editor');
+      expect(component.selectedFilePath).toBe('README.md');
+    });
+
+    it('should preserve unsaved Markdown edits when switching to Split and returning from Projects', () => {
+      component.selectedRepoFolder = 'repo-a';
+      component.projectId = 'repo-a';
+      const tab = (component as any).ensureTabEntry('repo-a', 'README.md');
+      tab.content = '# Original';
+      tab.savedContent = '# Original';
+      tab.loaded = true;
+      component.activeTabKey = tab.key;
+      component.selectedFilePath = 'README.md';
+      component.activeFileContent = '# Original';
+      component.viewMode = 'editor';
+
+      // Simulate user typing in Monaco editor before clicking Split
+      (component as any).monacoEditor = {
+        getValue: () => '# Unsaved Heading',
+        layout: () => {},
+        dispose: () => {}
+      };
+      component.setMdViewMode('split');
+      expect(component.activeFileContent).toBe('# Unsaved Heading');
+      expect(tab.content).toBe('# Unsaved Heading');
+      expect(tab.isDirty).toBe(true);
+
+      // Switching to migration and back to editor must restore dirty buffer rather than reloading from disk
+      const loadSpy = spyOn(component, 'loadFileContent');
+      component.toggleViewMode('migration');
+      component.toggleViewMode('editor');
+      expect(loadSpy).not.toHaveBeenCalled();
+      expect(tab.isDirty).toBe(true);
+    });
+
+    it('should reject stale file responses from another repository with the same path and invalidate clean tabs on branch switch', () => {
+      const repoAResponse$ = new Subject<any>();
+      mockRestService.getGitFile$.and.callFake((repo: string) => {
+        if (repo === 'repo-a') return repoAResponse$.asObservable();
+        return of({ content: '# Repo B README' });
+      });
+
+      component.selectedRepoFolder = 'repo-a';
+      component.projectId = 'repo-a';
+      component.viewMode = 'editor';
+      const tabA = (component as any).ensureTabEntry('repo-a', 'README.md');
+      component.activeTabKey = tabA.key;
+      component.selectedFilePath = 'README.md';
+      component.loadFileContent();
+
+      // Switch to repo-b README.md before repo-a resolves
+      component.selectedRepoFolder = 'repo-b';
+      component.projectId = 'repo-b';
+      const tabB = (component as any).ensureTabEntry('repo-b', 'README.md');
+      component.activeTabKey = tabB.key;
+      component.selectedFilePath = 'README.md';
+      component.loadFileContent();
+      expect(component.activeFileContent).toBe('# Repo B README');
+
+      // Stale repo-a response arrives — must NOT overwrite active editor showing repo-b
+      repoAResponse$.next({ content: '# Repo A README' });
+      repoAResponse$.complete();
+      expect(component.activeFileContent).toBe('# Repo B README');
+
+      // Switching branches on repo-b must invalidate clean tab buffers
+      component.currentBranch = 'main';
+      mockRestService.switchGitBranch$ = jasmine.createSpy('switchGitBranch$').and.returnValue(of({ success: true }));
+      spyOn(component, 'loadBranches');
+      spyOn(component, 'loadProjectFiles');
+      component.onBranchChange('feature/new');
+      expect(tabB.loaded).toBe(false);
     });
   });
 });

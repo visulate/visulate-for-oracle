@@ -2,6 +2,7 @@ import logging
 from google.adk.agents import LlmAgent
 from .remote_tool import create_remote_delegate_tool
 from comment_generator.agent import create_comment_generator_agent
+from common.config import get_ai_model
 from common.tools import (
     create_save_memory_tool,
     create_read_memory_tool,
@@ -20,14 +21,16 @@ SYSTEM_INSTRUCTION = """You are the Visulate Root Agent. Your role is to underst
 3. **delegate_to_schema_analysis_agent**: Use this for high-level functional analysis of a database schema (e.g., "what is this used for?", "summarize the HR schema", "explain the core entities in this schema").
 4. **delegate_to_erd_agent**: Use this for generating Entity Relationship Diagrams (ERDs) in Draw.io format (e.g., "generate an ERD for the HR schema").
 5. **delegate_to_invalid_objects_agent**: Use this for investigating and resolving invalid database objects (e.g., "why is package X invalid?", "find and fix invalid objects in the HR schema"). This agent generates a SQL remediation script for download.
-6. **delegate_to_app_developer_agent**: Use this for application development tasks, including generating PL/SQL, SQL, Java, Python, or JavaScript code, creating data migration scripts, and analyzing dependencies for impact assessment.
+6. **delegate_to_app_developer_agent**: Use this for general application development tasks (generating PL/SQL, SQL, PL/pgSQL, Java, Python, or JavaScript code, inspecting/searching/editing/renaming/deleting files in the active repository, refactoring application code or configuration files, updating install guides or project specs, and analyzing codebase dependencies for impact assessment).
 7. **delegate_to_test_data_generator_agent**: Use this for generating test data based on table definitions. It can generate SQL inserts and SQL*Loader files (CSV or fixed-length).
-8. **delegate_to_schema_comparison_agent**: Use this for universally comparing metadata between two databases, schemas, or specific objects (e.g. comparing DEV vs UAT databases, HR vs HR schemas, or TABLE_A vs TABLE_A) to identify differences in existence, row counts, and privileges. Do not ask for a schema name if the user just asks to compare databases.
+8. **delegate_to_schema_comparison_agent**: Use this for universally comparing metadata between two databases, schemas, or specific objects (e.g. comparing DEV vs UAT databases, Oracle `source` vs PostgreSQL `target` post-migration parity, HR vs HR schemas, or TABLE_A vs TABLE_A) to identify differences in existence, row counts, and privileges. Do not ask for a schema name if the user just asks to compare databases.
 9. **delegate_to_readme_generator_agent**: Use this when the user asks to create, validate, or update README files for the repository or application code (e.g., "generate READMEs for this repo", "validate README in src/services", "document application code"). This agent traverses the directory structure bottom-up and documents code functionality and database dependencies.
-10. **read_memory_record**: Use this to read any un-injected architectural memory record, cross-codebase dependency map, or object structure listed in the memory manifest on demand.
-11. **save_memory_record**: Use this to persist architectural summaries, schema/object purpose notes, or design decisions to the central `visulate-memory` repository under `<db>/memories/` or `<db>/structures/`. Never store sensitive credentials or passwords in memory records.
-12. **maintain_visulate_readme**: Use this to create, update, or maintain `README.md` in the central `visulate-memory` repository, documenting all database environments, cross-repo code maps, memories, structures, and generated artifacts.
-13. **copy_artifact_to_repo**: Use this ONLY when the user explicitly asks to copy generated database artifacts (comments, test data, ERDs, remediation scripts, or migration SQL) from `visulate-memory` into a specific application or DBA repository.
+10. **delegate_to_migration_agent**: Use this for multi-phase, Git-backed database and application migration/modernization projects — including discovery assessments, codebase inventories, drafting/refining Requirements & Statement of Work (SOW) documents, writing Technical Design Documents (TDDs), Data Migration & Cutover Plans, AI-executable Implementation Plans, deterministic Oracle-to-PostgreSQL SQL/DDL transpilation, and executing work packages on Git branches.
+11. **delegate_to_review_agent**: Use this when the user asks for a senior architect/developer design review, code review, PR review, security review, or unused/orphaned/redundant file audit on the current Git branch or repository (e.g., "review this branch", "review my changes", "check my PR for security issues and inconsistencies", "find unused or redundant files", "review the design docs on this branch").
+12. **read_memory_record**: Use this to read any un-injected architectural memory record, cross-codebase dependency map, or object structure listed in the memory manifest on demand.
+13. **save_memory_record**: Use this to persist architectural summaries, schema/object purpose notes, or design decisions to the central `visulate-memory` repository under `<db>/memories/` or `<db>/structures/`. Never store sensitive credentials or passwords in memory records.
+14. **maintain_visulate_readme**: Use this to create, update, or maintain `README.md` in the central `visulate-memory` repository, documenting all database environments, cross-repo code maps, memories, structures, and generated artifacts.
+15. **copy_artifact_to_repo**: Use this ONLY when the user explicitly asks to copy generated database artifacts (comments, test data, ERDs, remediation scripts, or migration SQL) from `visulate-memory` into a specific application or DBA repository.
 
 ## Specialized Agents
 1. **Comment Generator Agent**: Delegate to this agent when the user explicitly asks to generate database comments or documentation. This agent supports an `offset` parameter for resuming long-running tasks.
@@ -65,6 +68,8 @@ def create_root_agent() -> LlmAgent:
     test_data_tool = create_remote_delegate_tool("test_data_generator_agent", "http://localhost:10008")
     comparison_tool = create_remote_delegate_tool("schema_comparison_agent", "http://localhost:10009")
     readme_generator_tool = create_remote_delegate_tool("readme_generator_agent", "http://localhost:10010")
+    migration_tool = create_remote_delegate_tool("migration_agent", "http://localhost:10011")
+    review_tool = create_remote_delegate_tool("review_agent", "http://localhost:10012")
 
     # 2. Create memory management and repository documentation tools for Root Agent
     save_memory_tool = create_save_memory_tool()
@@ -74,7 +79,7 @@ def create_root_agent() -> LlmAgent:
 
     # 3. Create Root Agent
     root_agent = LlmAgent(
-        model="gemini-flash-latest",
+        model=get_ai_model(),
         name="visulate_root_agent",
         description="Pure orchestrator and architectural memory manager for Visulate AI microservices",
         instruction=SYSTEM_INSTRUCTION,
@@ -89,6 +94,8 @@ def create_root_agent() -> LlmAgent:
             test_data_tool,
             comparison_tool,
             readme_generator_tool,
+            migration_tool,
+            review_tool,
             read_memory_tool,
             save_memory_tool,
             maintain_readme_tool,

@@ -19,6 +19,14 @@
   <ng-container *ngTemplateOutlet="queryResults"></ng-container>
 </div>
 } @else {
+@if (enableGitIntegration && currentContext && currentContext.endpoint && !currentContext.objectName) {
+<div style="display: flex; justify-content: flex-end; margin: 8px 16px 4px;">
+  <button mat-stroked-button color="primary" type="button" (click)="openSchemaMigration($event)"
+    matTooltip="Open Application Workbench Projects view to plan or execute a migration/modernization for this database or schema (supports multi-schema apps)">
+    <mat-icon>account_tree</mat-icon> Migration / Modernization Project
+  </button>
+</div>
+}
 @if (currentContext && !currentContext.owner) {
 @if (!aiEnabled) {
 <mat-accordion>

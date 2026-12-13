@@ -53,12 +53,12 @@
           <span class="wb-field-label"><mat-icon>workspaces</mat-icon> Active Repository</span>
           <select class="wb-sidenav-select" [ngModel]="selectedRepoFolder" (ngModelChange)="onSidenavRepoChange($event)">
             <optgroup *ngIf="linkedReposForCurrentDb.length > 0" [label]="'Linked to ' + (selectedDbConnection || 'DB')">
-              <option *ngFor="let r of linkedReposForCurrentDb" [value]="r.folderName">
+              <option *ngFor="let r of linkedReposForCurrentDb; trackBy: trackByRepoFolder" [value]="r.folderName">
                 {{ r.folderName }}{{ r.role ? ' [' + r.role + ']' : '' }}
               </option>
             </optgroup>
             <optgroup label="All Repositories">
-              <option *ngFor="let r of otherReposForCurrentDb" [value]="r.folderName">
+              <option *ngFor="let r of otherReposForCurrentDb; trackBy: trackByRepoFolder" [value]="r.folderName">
                 {{ r.folderName }}{{ r.isMemoryRepo ? ' (Knowledge Base)' : '' }}
               </option>
             </optgroup>
@@ -72,7 +72,7 @@
               <option *ngFor="let b of availableBranches; trackBy: trackByString" [value]="b">{{ b }}</option>
             </select>
             <button mat-icon-button type="button" class="wb-inline-icon-btn"
-              matTooltip="Create New Branch" (click)="closeAppMenu(); showNewBranchInput = true">
+              matTooltip="Create New Branch" (click)="closeAppMenu(); openNewBranchDialog()">
               <mat-icon>add</mat-icon>
             </button>
           </div>
@@ -87,6 +87,11 @@
           (click)="closeAppMenu(); openGitStatusDialog()">
           <mat-icon>info</mat-icon>
           <span>Git Status...{{ dirtyFileCount > 0 ? ' (' + dirtyFileCount + ')' : '' }}</span>
+        </button>
+        <button mat-button class="wb-sidenav-action" [disabled]="!selectedRepoFolder"
+          (click)="closeAppMenu(); triggerBranchReview()">
+          <mat-icon color="accent">rate_review</mat-icon>
+          <span>Review Branch (AI Architect)</span>
         </button>
         <button mat-button class="wb-sidenav-action" [disabled]="!selectedRepoFolder"
           (click)="closeAppMenu(); openCommitDialog()">
@@ -161,6 +166,10 @@
       <mat-icon>info</mat-icon>
       <span>Status...{{ dirtyFileCount > 0 ? ' (' + dirtyFileCount + ' modified)' : '' }}</span>
     </button>
+    <button mat-menu-item (click)="triggerBranchReview()" [disabled]="!selectedRepoFolder">
+      <mat-icon color="accent">rate_review</mat-icon>
+      <span>Review Branch (AI Architect)</span>
+    </button>
     <mat-divider></mat-divider>
     <button mat-menu-item (click)="openCommitDialog()" [disabled]="!selectedRepoFolder">
       <mat-icon>commit</mat-icon>
@@ -179,7 +188,7 @@
       <span>Pull (Rebase){{ behindCount > 0 ? ' (' + behindCount + ')' : '' }}</span>
     </button>
     <mat-divider></mat-divider>
-    <button mat-menu-item (click)="showNewBranchInput = !showNewBranchInput" [disabled]="!selectedRepoFolder">
+    <button mat-menu-item (click)="openNewBranchDialog()" [disabled]="!selectedRepoFolder">
       <mat-icon>fork_right</mat-icon>
       <span>New Branch...</span>
     </button>
@@ -230,15 +239,6 @@
       <span>Refresh Workspaces</span>
     </button>
   </mat-menu>
-
-  <!-- Inline New Branch Form (shown only when triggered from Git menu) -->
-  <div *ngIf="showNewBranchInput && selectedRepoFolder" class="clone-bar">
-    <span class="clone-label">New branch in <strong>{{ selectedRepoFolder }}</strong>:</span>
-    <input type="text" class="clone-input" placeholder="e.g. feat/migrate-to-postgres" [(ngModel)]="newBranchName"
-      (keyup.enter)="createNewBranch()" />
-    <button mat-raised-button color="primary" (click)="createNewBranch()" [disabled]="!newBranchName.trim()">Create Branch</button>
-    <button mat-button (click)="showNewBranchInput = false">Cancel</button>
-  </div>
 
   <!-- Inline Clone Form (shown only when triggered from Git/Explorer menu) -->
   <div *ngIf="showCloneForm" class="clone-bar">
@@ -502,6 +502,10 @@
           <mat-icon>sync</mat-icon>
           <span>Pull (Rebase)</span>
         </button>
+        <button mat-menu-item (click)="activateWorkspace(ws.folderName, false); openNewBranchDialog()">
+          <mat-icon>fork_right</mat-icon>
+          <span>New Branch...</span>
+        </button>
         <button mat-menu-item *ngIf="ws.gitStatus?.hasRemote" (click)="activateWorkspace(ws.folderName, false); pruneGoneBranches()">
           <mat-icon>cleaning_services</mat-icon>
           <span>Prune Gone Branches...</span>
@@ -582,50 +586,77 @@
     <!-- CENTER PANEL: Editor Viewport -->
     <div class="editor-panel">
       <div class="editor-header">
-        <span class="active-file-title">
-          <mat-icon>{{ activeCompare ? 'compare_arrows' : 'insert_drive_file' }}</mat-icon>
-          <ng-container *ngIf="activeCompare; else standardTitle">
-            {{ activeCompare.leftRepo }}/{{ activeCompare.leftPath }} ↔ {{ activeCompare.rightRepo }}/{{ activeCompare.rightPath }}
-          </ng-container>
-          <ng-template #standardTitle>
-            {{ selectedFilePath ? (selectedRepoFolder + '/' + selectedFilePath) : 'Select a file to edit' }}
-          </ng-template>
-        </span>
-        <span class="view-indicator" *ngIf="selectedFilePath && !activeCompare">
-          {{ viewMode === 'editor' ? 'Editor' : 'Diff (HEAD vs Working Tree)' }}
+        <span class="active-file-title"
+          [title]="activeCompare ? (activeCompare.leftRepo + '/' + activeCompare.leftPath + ' ↔ ' + activeCompare.rightRepo + '/' + activeCompare.rightPath) : (activeAiDiff ? ('AI Diff: ' + activeAiDiff.repo + '/' + activeAiDiff.path) : (selectedFilePath ? (selectedRepoFolder + '/' + selectedFilePath) : 'Select a file to edit'))">
+          <mat-icon>{{ activeCompare ? 'compare_arrows' : (activeAiDiff ? 'difference' : 'insert_drive_file') }}</mat-icon>
+          <span class="active-file-path">
+            <ng-container *ngIf="activeCompare; else checkAiDiffTitle">
+              {{ activeCompare.leftRepo }}/{{ activeCompare.leftPath }} ↔ {{ activeCompare.rightRepo }}/{{ activeCompare.rightPath }}
+            </ng-container>
+            <ng-template #checkAiDiffTitle>
+              <ng-container *ngIf="activeAiDiff; else standardTitle">
+                AI Diff: {{ activeAiDiff.repo }}/{{ activeAiDiff.path }}
+                <span class="ai-diff-header-stats">
+                  <span class="stat-add" *ngIf="activeAiDiff.addedLines > 0">+{{ activeAiDiff.addedLines }}</span>
+                  <span class="stat-del" *ngIf="activeAiDiff.removedLines > 0">-{{ activeAiDiff.removedLines }}</span>
+                </span>
+              </ng-container>
+            </ng-template>
+            <ng-template #standardTitle>
+              {{ selectedFilePath ? (selectedRepoFolder + '/' + selectedFilePath) : 'Select a file to edit' }}
+            </ng-template>
+          </span>
         </span>
         <button *ngIf="activeCompare" mat-stroked-button class="clear-compare-btn" (click)="clearCustomCompare()">
           <mat-icon>close</mat-icon> Exit Compare
         </button>
-        <span class="editor-header-spacer"></span>
-
-        <!-- Compact Editor / Diff Toggle -->
-        <div class="mode-toggle editor-mode-toggle" *ngIf="selectedFilePath">
-          <button mat-button [class.active-mode]="viewMode === 'editor'" (click)="toggleViewMode('editor')" matTooltip="Single File Editor">
-            <mat-icon>code</mat-icon> Editor
+        <div *ngIf="activeAiDiff" class="ai-diff-header-actions">
+          <button mat-stroked-button color="warn" class="clear-compare-btn" (click)="revertAiChange()"
+            matTooltip="Revert this file back to its pre-AI snapshot">
+            <mat-icon>undo</mat-icon><span class="btn-label"> Revert AI</span>
           </button>
-          <button mat-button [class.active-mode]="viewMode === 'diff'" (click)="toggleViewMode('diff')" matTooltip="Side-by-Side Diff (HEAD vs Working Tree)">
-            <mat-icon>difference</mat-icon> Diff
+          <button mat-stroked-button class="clear-compare-btn" (click)="exitAiDiff()"
+            matTooltip="Return to editor view">
+            <mat-icon>close</mat-icon><span class="btn-label"> Exit Diff</span>
+          </button>
+        </div>
+        <button *ngIf="!activeAiDiff && !activeCompare && activeTab?.aiDiff" mat-stroked-button color="accent"
+          class="clear-compare-btn ai-diff-quick-btn"
+          (click)="openAiFileDiff(activeTab?.aiDiff)"
+          matTooltip="View Before vs. After diff of the last AI change to this file">
+          <mat-icon>difference</mat-icon><span class="btn-label"> AI Diff</span>
+        </button>
+
+        <!-- Compact Editor / Diff / Projects Mode Toggle -->
+        <div class="mode-toggle editor-mode-toggle">
+          <button mat-button [class.active-mode]="viewMode === 'editor'" (click)="toggleViewMode('editor')" matTooltip="Single File Editor">
+            <mat-icon>code</mat-icon><span class="btn-label"> Editor</span>
+          </button>
+          <button mat-button [class.active-mode]="viewMode === 'diff'" (click)="toggleViewMode('diff')" [disabled]="!selectedFilePath" matTooltip="Side-by-Side Diff (HEAD vs Working Tree)">
+            <mat-icon>difference</mat-icon><span class="btn-label"> Diff</span>
+          </button>
+          <button mat-button [class.active-mode]="viewMode === 'migration'" (click)="toggleViewMode('migration')" matTooltip="Git-Backed Migration & Modernization Projects">
+            <mat-icon>account_tree</mat-icon><span class="btn-label"> Projects</span>
           </button>
         </div>
 
         <!-- Markdown View Mode Toggles (Edit / Split / Preview) -->
         <div class="md-mode-toggle-group" *ngIf="selectedFilePath && isMarkdownFile && viewMode === 'editor'">
           <button mat-button class="md-mode-btn" [class.active]="mdViewMode === 'edit'" (click)="setMdViewMode('edit')" matTooltip="Edit Markdown Source">
-            <mat-icon>code</mat-icon> Edit
+            <mat-icon>code</mat-icon><span class="btn-label">Edit</span>
           </button>
           <button mat-button class="md-mode-btn" [class.active]="mdViewMode === 'split'" (click)="setMdViewMode('split')" matTooltip="Side-by-Side Split View">
-            <mat-icon>vertical_split</mat-icon> Split
+            <mat-icon>vertical_split</mat-icon><span class="btn-label">Split</span>
           </button>
           <button mat-button class="md-mode-btn" [class.active]="mdViewMode === 'preview'" (click)="setMdViewMode('preview')" matTooltip="Preview Formatted Markdown">
-            <mat-icon>visibility</mat-icon> Preview
+            <mat-icon>visibility</mat-icon><span class="btn-label">Preview</span>
           </button>
         </div>
 
         <!-- Save Active File -->
         <button *ngIf="selectedFilePath" mat-stroked-button color="primary" class="editor-save-btn" (click)="saveDraft()"
           [disabled]="!selectedRepoFolder || !selectedFilePath" matTooltip="Save file (Ctrl+S)">
-          <mat-icon>save</mat-icon> Save
+          <mat-icon>save</mat-icon><span class="btn-label"> Save</span>
         </button>
 
         <!-- Soft-Wrap Toggle Button -->
@@ -644,9 +675,81 @@
           matTooltip="Current file actions" aria-label="Current file actions">
           <mat-icon>more_vert</mat-icon>
         </button>
+
+        <!-- Restore Right Panel Button (shown when AI / DB Context panel is hidden) -->
+        <button *ngIf="rightPanelHidden" mat-stroked-button class="show-right-panel-btn"
+          (click)="showRightPanel('ai')"
+          matTooltip="Show AI Assistant & DB Context Panel"
+          aria-label="Show AI Panel">
+          <mat-icon>smart_toy</mat-icon><span class="btn-label"> Show AI</span>
+        </button>
       </div>
 
-      <div class="editor-viewport" [class.split-layout]="viewMode === 'editor' && isMarkdownFile && mdViewMode === 'split'">
+      <!-- Multi-File Open Document Tab Bar -->
+      <div *ngIf="openTabs.length > 0 && viewMode !== 'migration'" class="editor-tabs-bar" role="tablist" aria-label="Open documents">
+        <div class="editor-tabs-scroll">
+          <div *ngFor="let tab of openTabs; let i = index; trackBy: trackByTabKey"
+            class="editor-tab"
+            [class.active-editor-tab]="tab.key === activeTabKey"
+            role="tab"
+            [attr.tabindex]="tab.key === activeTabKey ? 0 : -1"
+            [attr.aria-selected]="tab.key === activeTabKey"
+            [title]="tab.repo + '/' + tab.path + (tab.isDirty ? ' (unsaved)' : '')"
+            (click)="activateTab(tab)"
+            (keydown)="onTabKeydown($event, i, tab)"
+            (auxclick)="onTabAuxClick($event, tab)">
+            <mat-icon class="tab-file-icon">{{ tab.isMarkdown ? 'article' : 'description' }}</mat-icon>
+            <span class="tab-file-name">{{ tab.name }}</span>
+            <span *ngIf="getTabSublabel(tab) as sub" class="tab-file-sub">{{ sub }}</span>
+            <span *ngIf="tab.aiDiff" class="tab-ai-dot" title="Modified by AI — click AI Diff to inspect"
+              (click)="openAiFileDiff(tab.aiDiff); $event.stopPropagation()">AI</span>
+            <span *ngIf="tab.isDirty" class="tab-dirty-dot" title="Unsaved changes">●</span>
+            <button type="button" class="tab-close-btn"
+              (click)="closeTab(tab, $event)"
+              [attr.aria-label]="'Close ' + tab.name"
+              title="Close document">
+              <mat-icon>close</mat-icon>
+            </button>
+          </div>
+        </div>
+        <button mat-icon-button type="button" class="tabs-overflow-btn" [matMenuTriggerFor]="editorTabsMenu"
+          matTooltip="Document tab actions" aria-label="Document tab actions">
+          <mat-icon>more_vert</mat-icon>
+        </button>
+        <mat-menu #editorTabsMenu="matMenu">
+          <button mat-menu-item *ngIf="activeTab" (click)="closeTab(activeTab)">
+            <mat-icon>close</mat-icon>
+            <span>Close Active Document</span>
+          </button>
+          <button mat-menu-item *ngIf="openTabs.length > 1 && activeTab" (click)="closeOtherTabs(activeTab)">
+            <mat-icon>tab_unselected</mat-icon>
+            <span>Close Other Documents</span>
+          </button>
+          <button mat-menu-item (click)="closeAllTabs()">
+            <mat-icon>clear_all</mat-icon>
+            <span>Close All Documents</span>
+          </button>
+        </mat-menu>
+      </div>
+
+      <!-- Migration & Modernization Projects Panel -->
+      <div *ngIf="viewMode === 'migration'" class="editor-viewport">
+        <app-modernization-program
+          [selectedDb]="selectedDbConnection"
+          [selectedRepo]="selectedRepoFolder"
+          [memoryRepoName]="memoryRepoName"
+          [associations]="associations"
+          [localRepos]="localRepoNames"
+          [databaseConnections]="dbEndpoints"
+          [initialSchema]="migrationInitialSchema"
+          (openDocument)="onModernizationOpenDocument($event)"
+          (branchChanged)="onModernizationBranchChanged($event)"
+          (projectChanged)="onModernizationProjectChanged($event)"
+          (askAgent)="onModernizationAskAgent($event)">
+        </app-modernization-program>
+      </div>
+
+      <div [style.display]="viewMode === 'migration' ? 'none' : 'flex'" class="editor-viewport" [class.split-layout]="viewMode === 'editor' && isMarkdownFile && mdViewMode === 'split'">
         <div *ngIf="!selectedFilePath && selectedRepoFolder" class="no-file-selected-overlay">
           <mat-icon class="no-file-icon">note_add</mat-icon>
           <h3>No File Selected</h3>
@@ -674,7 +777,7 @@
     </div>
 
     <!-- RIGHT PANEL: AI Assistant & Database Data Dictionary Context -->
-    <div class="sidebar-panel db-context-panel" [class.ai-tab-active]="rightPanelTab === 'ai'" [class.ai-panel-wide]="rightPanelTab === 'ai' && aiPanelWide">
+    <div class="sidebar-panel db-context-panel" [class.ai-tab-active]="rightPanelTab === 'ai'" [class.panel-hidden]="rightPanelHidden">
       <div class="panel-header right-panel-tabs-header">
         <div class="panel-tabs">
           <button mat-button class="tab-btn" [class.active-tab]="rightPanelTab === 'ai'" (click)="setRightPanelTab('ai')" matTooltip="Application AI Interactions">
@@ -684,18 +787,18 @@
             <mat-icon>storage</mat-icon> DB Context
           </button>
         </div>
-        <div class="panel-header-actions" *ngIf="rightPanelTab === 'ai'">
-          <button mat-icon-button class="panel-header-action-btn" (click)="toggleAiPanelWidth()" [matTooltip]="aiPanelWide ? 'Standard Panel Width' : 'Widen Panel'" aria-label="Toggle Panel Width">
-            <mat-icon>{{ aiPanelWide ? 'close_fullscreen' : 'open_in_full' }}</mat-icon>
-          </button>
-          <button mat-icon-button class="panel-header-action-btn" (click)="toggleFullScreenChat()" matTooltip="Full Screen AI Assistant" aria-label="Full Screen">
+        <div class="panel-header-actions">
+          <button *ngIf="rightPanelTab === 'ai'" mat-icon-button class="panel-header-action-btn" (click)="toggleFullScreenChat()" matTooltip="Full Screen AI Assistant" aria-label="Full Screen">
             <mat-icon>fullscreen</mat-icon>
+          </button>
+          <button mat-icon-button class="panel-header-action-btn" (click)="toggleRightPanelHidden()" matTooltip="Hide Panel" aria-label="Hide Panel">
+            <mat-icon>chevron_right</mat-icon>
           </button>
         </div>
       </div>
 
-      <!-- TAB 1: AI Assistant -->
-      <div *ngIf="rightPanelTab === 'ai'" class="ai-assistant-body">
+      <!-- TAB 1: AI Assistant (kept mounted with display toggle so draft text and live streams survive tab switches) -->
+      <div [style.display]="rightPanelTab === 'ai' ? 'flex' : 'none'" class="ai-assistant-body">
         <!-- Quick Action Chips -->
         <div class="ai-quick-actions">
           <button mat-stroked-button class="quick-chip-btn action-readme" (click)="triggerReadmeGeneration('selected')" [disabled]="!selectedRepoFolder || isMemoryRepoSelected" [matTooltip]="selectedNodeDir ? 'Generate READMEs for directory: ' + selectedNodeDir : 'Generate READMEs for repository'">
@@ -815,7 +918,7 @@
 
     <div class="footer-right">
       <button type="button" class="footer-item" *ngIf="currentFileDbObjects.length > 0"
-        (click)="rightPanelTab = 'context'"
+        (click)="showRightPanel('context')"
         [title]="'Referenced DB objects: ' + currentFileDbObjects.join(', ')">
         <mat-icon>table_chart</mat-icon>
         <span>{{ currentFileDbObjects.length }} DB {{ currentFileDbObjects.length === 1 ? 'obj' : 'objs' }}</span>
@@ -837,6 +940,65 @@
       </button>
     </div>
   </footer>
+
+  <!-- Create New Branch Dialog Template -->
+  <ng-template #newBranchDialog>
+    <div class="new-branch-dialog-container">
+      <h2 mat-dialog-title class="new-branch-dialog-title">
+        <mat-icon color="primary">fork_right</mat-icon> Create New Branch
+      </h2>
+      <mat-dialog-content class="new-branch-dialog-content">
+        <div class="branch-dialog-meta">
+          <span><strong>Repository:</strong> {{ selectedRepoFolder }}</span>
+          <span><strong>Current branch:</strong> <code>{{ currentBranch || 'HEAD' }}</code></span>
+        </div>
+
+        <label class="branch-dialog-field">
+          <span class="branch-dialog-label">New Branch Name *</span>
+          <input type="text" class="branch-dialog-input"
+            placeholder="e.g. feat/requirements-update"
+            [(ngModel)]="newBranchName"
+            cdkFocusInitial
+            (keyup.enter)="submitNewBranchDialog()" />
+        </label>
+
+        <label class="branch-dialog-field">
+          <span class="branch-dialog-label">Branch From (Base Branch)</span>
+          <select class="branch-dialog-select" [(ngModel)]="newBranchBase">
+            <option *ngFor="let b of availableBranches; trackBy: trackByString" [value]="b">
+              {{ b }}{{ b === currentBranch ? ' (current)' : '' }}
+            </option>
+          </select>
+        </label>
+
+        <label class="branch-dialog-checkbox" [class.disabled-check]="!hasConfiguredRemote">
+          <input type="checkbox" [(ngModel)]="newBranchPullRebase" [disabled]="!hasConfiguredRemote" />
+          <span>
+            Update <code>{{ newBranchBase || currentBranch || 'base' }}</code> with <code>git pull --rebase</code> from <code>{{ activeRemoteName }}</code> before creating the branch
+            <small *ngIf="!hasConfiguredRemote" class="branch-dialog-muted"> (unavailable — local-only repository)</small>
+          </span>
+        </label>
+
+        <div *ngIf="dirtyFileCount > 0 && (newBranchBase !== currentBranch || (newBranchPullRebase && hasConfiguredRemote))"
+          class="branch-dialog-warning">
+          <mat-icon>warning</mat-icon>
+          <span>You have {{ dirtyFileCount }} uncommitted change(s) on <code>{{ currentBranch }}</code>. Commit or discard them before switching or rebasing the base branch.</span>
+        </div>
+
+        <div class="branch-dialog-preview">
+          <div class="branch-dialog-preview-label">Git commands to run</div>
+          <pre class="branch-dialog-preview-code"><ng-container *ngFor="let cmd of newBranchPreviewCommands">{{ cmd }}
+</ng-container></pre>
+        </div>
+      </mat-dialog-content>
+      <mat-dialog-actions align="end" class="delete-dialog-actions">
+        <button mat-button [mat-dialog-close]="false">Cancel</button>
+        <button mat-raised-button color="primary" [mat-dialog-close]="true" [disabled]="!newBranchName.trim() || isLoading">
+          <mat-icon>fork_right</mat-icon> Create Branch
+        </button>
+      </mat-dialog-actions>
+    </div>
+  </ng-template>
 
   <!-- Confirm Delete Dialog Template -->
   <ng-template #confirmDeleteDialog let-data>

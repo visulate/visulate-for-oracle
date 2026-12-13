@@ -6,7 +6,7 @@ from google.adk.tools.function_tool import FunctionTool
 # Import from local modules
 from comment_generator.main import CommentGenerator, MCPClient
 from common.credentials import CredentialManager
-from common.config import resolve_repo_for_db, get_default_memory_repo_name
+from common.config import get_ai_model, resolve_repo_for_db, get_default_memory_repo_name
 from common.readme_builder import update_visulate_readme
 from common.context import session_id_var, browser_session_id_var, progress_callback_var, auth_token_var, cancelled_var, ui_context_var, db_credentials_var, timeout_signal_var, cancelled_sessions
 import asyncio
@@ -187,7 +187,7 @@ def create_comment_generator_agent() -> LlmAgent:
     api_server_tools, query_engine_tools = get_mcp_toolsets()
 
     return LlmAgent(
-        model="gemini-flash-latest",
+        model=get_ai_model(),
         name="comment_generator_agent",
         description="An agent that generates comments for Oracle database objects.",
         instruction=SYSTEM_INSTRUCTION,

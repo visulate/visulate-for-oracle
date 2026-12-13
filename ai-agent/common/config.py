@@ -8,6 +8,57 @@ from urllib.parse import urlparse
 logger = logging.getLogger(__name__)
 
 DEFAULT_MEMORY_REPO_FALLBACK = "visulate-memory"
+DEFAULT_GEMINI_API_MODEL = "gemini-4-neon"
+DEFAULT_VERTEX_AI_MODEL = "gemini-4-neon"
+
+
+def is_vertex_ai_enabled() -> bool:
+    """Returns True when Vertex AI mode is enabled via environment variables."""
+    raw = (os.getenv("GOOGLE_GENAI_USE_VERTEXAI") or "").strip().lower()
+    if raw in ("true", "1", "yes"):
+        return True
+    if raw in ("false", "0", "no"):
+        return False
+    if (os.getenv("VERTEX_AI") or "").strip().lower() in ("true", "1", "yes"):
+        return True
+    return bool(
+        os.getenv("GOOGLE_CLOUD_PROJECT")
+        and not os.getenv("GOOGLE_API_KEY")
+        and not os.getenv("GOOGLE_AI_KEY")
+        and not os.getenv("GEMINI_API_KEY")
+    )
+
+
+def ensure_vertex_ai_defaults() -> bool:
+    """
+    When Vertex AI mode is enabled, ensures GOOGLE_GENAI_USE_VERTEXAI=true and
+    defaults GOOGLE_CLOUD_LOCATION to the US multi-region 'us' if unset.
+    Returns True if Vertex AI mode is active.
+    """
+    if is_vertex_ai_enabled():
+        os.environ.setdefault("GOOGLE_GENAI_USE_VERTEXAI", "true")
+        if not (os.getenv("GOOGLE_CLOUD_LOCATION") or "").strip():
+            os.environ["GOOGLE_CLOUD_LOCATION"] = "us"
+        return True
+    return False
+
+
+def get_ai_model(default_override: Optional[str] = None) -> str:
+    """
+    Resolves the Gemini model ID for ADK agents and GenAI SDK clients.
+    - Respects explicit env overrides: VISULATE_AI_MODEL, GEMINI_MODEL, MODEL.
+    - Defaults to 'gemini-4-neon' on both Vertex AI (served via the US
+      multi-region 'us' endpoint for US data residency, 'eu', or 'global')
+      and the Gemini Developer API.
+    """
+    vertex_enabled = ensure_vertex_ai_defaults()
+    for env_name in ("VISULATE_AI_MODEL", "GEMINI_MODEL", "MODEL"):
+        val = (os.getenv(env_name) or "").strip()
+        if val:
+            return val
+    if default_override:
+        return default_override
+    return DEFAULT_VERTEX_AI_MODEL if vertex_enabled else DEFAULT_GEMINI_API_MODEL
 
 
 def get_default_memory_repo_name() -> str:
@@ -181,10 +232,32 @@ def get_mcp_urls():
 
 def get_ai_timeout() -> int:
     """
-    Get the AI session timeout in seconds.
+    Get the AI foreground streaming timeout in seconds.
     Default: 240 seconds (to provide a safety buffer before GCP Load Balancer's 300s limit).
     """
     return int(os.getenv("VISULATE_AI_TIMEOUT", "240"))
+
+
+def get_ai_auto_background_seconds() -> int:
+    """
+    Seconds after which a long-running foreground streaming task automatically switches
+    to background mode (prior to the 240s foreground timeout and 300s load-balancer timeout).
+    Default: VISULATE_AI_TIMEOUT - 30 (i.e. 210s when VISULATE_AI_TIMEOUT=240).
+    """
+    fg_timeout = get_ai_timeout()
+    default_val = max(1, fg_timeout - 30) if fg_timeout > 30 else max(1, fg_timeout - 5)
+    raw = os.getenv("VISULATE_AI_AUTO_BACKGROUND_SECONDS")
+    if raw is None or not raw.strip():
+        return default_val
+    return max(1, int(raw))
+
+
+def get_ai_background_timeout() -> int:
+    """
+    Get the AI background/detached job timeout ceiling in seconds.
+    Default: 1800 seconds (30 minutes).
+    """
+    return int(os.getenv("VISULATE_AI_BACKGROUND_TIMEOUT", "1800"))
 
 def get_max_attachments() -> int:
     """

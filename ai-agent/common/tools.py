@@ -183,10 +183,10 @@ def create_save_memory_tool() -> FunctionTool:
             real_target = os.path.realpath(target_file)
             if not real_target.startswith(real_repo + os.sep):
                 return "Invalid memory record path."
-            rel_file_path = os.path.relpath(real_target, real_repo)
+            rel_file_path = os.path.relpath(real_target, real_repo).replace("\\", "/")
 
-            with open(target_file, "w", encoding="utf-8") as f:
-                f.write(content.strip() + "\n")
+            from common.file_changes import write_text_tracked
+            write_text_tracked(target_file, content.strip() + "\n", repo=memory_repo_name, rel_path=rel_file_path)
 
             # Automatically maintain README.md in visulate-memory
             try:
@@ -353,7 +353,7 @@ def create_copy_artifact_to_repo_tool() -> FunctionTool:
     ) -> str:
         """
         Explicitly copies a generated artifact (such as comment scripts, test data, ERDs,
-        remediation scripts, or Ora2Pg SQL) from the central visulate-memory repository
+        remediation scripts, or migration SQL) from the central visulate-memory repository
         into a target application or DBA code repository working tree (uncommitted).
 
         Args:
