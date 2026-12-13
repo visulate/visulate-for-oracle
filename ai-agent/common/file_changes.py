@@ -523,7 +523,7 @@ def emit_file_change(
     """
     norm_before = before_content or ""
     norm_after = after_content or ""
-    if norm_before == norm_after and action != "created":
+    if norm_before == norm_after and action not in ("created", "deleted"):
         return None
 
     inferred_action = action or ("created" if not norm_before else "modified")

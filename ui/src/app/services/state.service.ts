@@ -24,6 +24,7 @@ export interface AiFileChange {
   id: string;
   repo: string;
   path: string;
+  branch?: string;
   action: 'created' | 'modified' | 'deleted';
   before: string;
   after: string;
@@ -424,34 +425,83 @@ export class StateService {
   private openFileRequestSubject = new Subject<{ repo: string; path: string }>();
   openFileRequest$ = this.openFileRequestSubject.asObservable();
 
+  private mergeAiFileChange(prev: AiFileChange, next: AiFileChange): AiFileChange | null {
+    // If branch changed between snapshots, start a fresh lifecycle instead of merging across branches
+    if (prev.branch && next.branch && prev.branch !== next.branch) {
+      return next;
+    }
+    if (prev.action === 'created' && next.action === 'deleted') {
+      return null;
+    }
+    if (prev.action === 'deleted' && next.action !== 'deleted') {
+      if (!prev.truncated && !next.truncated && (prev.before || '') === (next.after || '')) {
+        return null;
+      }
+      return {
+        ...next,
+        action: 'modified',
+        branch: next.branch || prev.branch,
+        before: prev.before,
+        truncated: Boolean(prev.truncated || next.truncated)
+      };
+    }
+    const netAction: AiFileChange['action'] =
+      prev.action === 'created' ? 'created' : next.action;
+    return {
+      ...next,
+      action: netAction,
+      branch: next.branch || prev.branch,
+      before: prev.before,
+      truncated: Boolean(prev.truncated || next.truncated)
+    };
+  }
+
   notifyAiFileChanged(change: AiFileChange): void {
     if (!change || !change.path) return;
     const key = `${change.repo || ''}::${change.path}`;
     const prev = this.latestAiFileChanges.get(key);
-    let merged: AiFileChange = change;
     if (prev) {
-      if (prev.action === 'created' && change.action === 'deleted') {
+      const merged = this.mergeAiFileChange(prev, change);
+      if (!merged) {
         this.latestAiFileChanges.delete(key);
         this.aiFileChangedSubject.next(change);
         return;
       }
-      merged = {
-        ...change,
-        action: (prev.action === 'modified' && change.action === 'deleted') ? 'deleted' : prev.action === 'created' ? 'created' : change.action,
-        before: prev.before,
-        truncated: Boolean(prev.truncated || change.truncated)
-      };
+      this.latestAiFileChanges.set(key, merged);
+      this.aiFileChangedSubject.next(merged);
+      return;
     }
-    this.latestAiFileChanges.set(key, merged);
-    this.aiFileChangedSubject.next(merged);
+    this.latestAiFileChanges.set(key, change);
+    this.aiFileChangedSubject.next(change);
   }
 
-  getLatestAiFileChange(repo: string, path: string): AiFileChange | null {
-    return this.latestAiFileChanges.get(`${repo || ''}::${path}`) || null;
+  getLatestAiFileChange(repo: string, path: string, branch?: string): AiFileChange | null {
+    const entry = this.latestAiFileChanges.get(`${repo || ''}::${path}`) || null;
+    if (!entry) return null;
+    if (branch && entry.branch && entry.branch !== branch) {
+      return null;
+    }
+    return entry;
   }
 
   clearLatestAiFileChange(repo: string, path: string): void {
     this.latestAiFileChanges.delete(`${repo || ''}::${path}`);
+  }
+
+  clearLatestAiFileChangesForRepo(repo: string, paths?: string[]): void {
+    if (!repo) return;
+    if (Array.isArray(paths) && paths.length > 0) {
+      for (const p of paths) {
+        this.latestAiFileChanges.delete(`${repo}::${p}`);
+      }
+      return;
+    }
+    const prefix = `${repo}::`;
+    for (const key of Array.from(this.latestAiFileChanges.keys())) {
+      if (key.startsWith(prefix)) {
+        this.latestAiFileChanges.delete(key);
+      }
+    }
   }
 
   requestOpenAiDiff(change: AiFileChange): void {
@@ -545,14 +595,12 @@ export class StateService {
     const existingList = [...(target.fileChanges || [])];
     const fcIdx = existingList.findIndex(fc => fc.repo === change.repo && fc.path === change.path);
     if (fcIdx >= 0) {
-      existingList[fcIdx] = {
-        ...existingList[fcIdx],
-        after: change.after,
-        addedLines: change.addedLines,
-        removedLines: change.removedLines,
-        truncated: Boolean(existingList[fcIdx].truncated || change.truncated),
-        timestamp: change.timestamp
-      };
+      const merged = this.mergeAiFileChange(existingList[fcIdx], change);
+      if (merged) {
+        existingList[fcIdx] = merged;
+      } else {
+        existingList.splice(fcIdx, 1);
+      }
     } else {
       existingList.push(change);
     }
@@ -581,14 +629,12 @@ export class StateService {
     const existingList = [...(last.fileChanges || [])];
     const idx = existingList.findIndex(fc => fc.repo === change.repo && fc.path === change.path);
     if (idx >= 0) {
-      existingList[idx] = {
-        ...existingList[idx],
-        after: change.after,
-        addedLines: change.addedLines,
-        removedLines: change.removedLines,
-        truncated: Boolean(existingList[idx].truncated || change.truncated),
-        timestamp: change.timestamp
-      };
+      const merged = this.mergeAiFileChange(existingList[idx], change);
+      if (merged) {
+        existingList[idx] = merged;
+      } else {
+        existingList.splice(idx, 1);
+      }
     } else {
       existingList.push(change);
     }

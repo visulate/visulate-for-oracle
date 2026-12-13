@@ -566,19 +566,32 @@ class OracleToPostgresAdapter(DialectMigrationAdapter):
                 comment_stmts.append(f"COMMENT ON COLUMN {qualified}.{cname} IS '{safe_cc}';")
 
         # Constraints (PK, UK, FK, CHECK)
+        constraint_backed_names: set[str] = set()
+        constraint_backed_col_tuples: set[tuple[str, ...]] = set()
         for con in constraints:
             ctype = str(con.get("CONSTRAINT_TYPE") or con.get("type") or "").upper()
             con_name = str(con.get("CONSTRAINT_NAME") or con.get("name") or "").lower()
             cols = [str(c).lower() for c in (con.get("columns") or []) if c]
             if ctype in ("P", "PRIMARY KEY") and cols:
-                col_lines.append(f"    CONSTRAINT {con_name or f'pk_{tbl_ident}'} PRIMARY KEY ({', '.join(cols)})")
+                eff_name = con_name or f"pk_{tbl_ident}"
+                constraint_backed_names.add(eff_name)
+                constraint_backed_col_tuples.add(tuple(cols))
+                col_lines.append(f"    CONSTRAINT {eff_name} PRIMARY KEY ({', '.join(cols)})")
             elif ctype in ("U", "UNIQUE") and cols:
-                col_lines.append(f"    CONSTRAINT {con_name or f'uk_{tbl_ident}'} UNIQUE ({', '.join(cols)})")
+                eff_name = con_name or f"uk_{tbl_ident}"
+                constraint_backed_names.add(eff_name)
+                constraint_backed_col_tuples.add(tuple(cols))
+                col_lines.append(f"    CONSTRAINT {eff_name} UNIQUE ({', '.join(cols)})")
             elif ctype in ("R", "FOREIGN KEY") and cols and con.get("ref_table"):
                 ref_tbl = str(con["ref_table"]).lower()
-                if schema_name and "." not in ref_tbl:
-                    ref_tbl = f"{schema_name.lower()}.{ref_tbl}"
-                ref_cols = [str(c).lower() for c in (con.get("ref_columns") or cols)]
+                ref_owner = str(con.get("ref_owner") or con.get("REF_OWNER") or "").strip().lower()
+                if "." not in ref_tbl:
+                    if ref_owner:
+                        ref_tbl = f"{ref_owner}.{ref_tbl}"
+                    elif schema_name:
+                        ref_tbl = f"{schema_name.lower()}.{ref_tbl}"
+                raw_ref_cols = con.get("ref_columns") or con.get("REF_COLUMNS") or []
+                ref_cols = [str(c).lower() for c in raw_ref_cols if c] or cols
                 on_del = str(con.get("delete_rule") or "").upper()
                 del_clause = f" ON DELETE {on_del}" if on_del in ("CASCADE", "SET NULL") else ""
                 col_lines.append(
@@ -589,7 +602,17 @@ class OracleToPostgresAdapter(DialectMigrationAdapter):
                 cond = str(con["search_condition"]).strip()
                 # Skip auto-generated Oracle NOT NULL check constraints
                 if not re.match(r'^"?[A-Za-z0-9_$]+"?\s+IS\s+NOT\s+NULL$', cond, re.IGNORECASE):
-                    col_lines.append(f"    CONSTRAINT {con_name or f'chk_{tbl_ident}'} CHECK ({cond})")
+                    # Normalize double-quoted Oracle column identifiers (e.g. "PRICE" >= 0 -> price >= 0)
+                    # while preserving single-quoted string literals intact.
+                    parts_chk = re.split(r"('(?:''|[^'])*')", cond)
+                    for idx_p in range(0, len(parts_chk), 2):
+                        parts_chk[idx_p] = re.sub(
+                            r'"([A-Za-z_][A-Za-z0-9_$]*)"',
+                            lambda m: m.group(1).lower(),
+                            parts_chk[idx_p],
+                        )
+                    normalized_cond = "".join(parts_chk)
+                    col_lines.append(f"    CONSTRAINT {con_name or f'chk_{tbl_ident}'} CHECK ({normalized_cond})")
 
         ddl_blocks = [f"CREATE TABLE {qualified} (\n" + ",\n".join(col_lines) + "\n);"]
 
@@ -598,7 +621,11 @@ class OracleToPostgresAdapter(DialectMigrationAdapter):
             idx_cols = [str(c).lower() for c in (idx.get("columns") or []) if c]
             if not idx_name or not idx_cols:
                 continue
-            unique = "UNIQUE " if str(idx.get("UNIQUENESS") or idx.get("uniqueness") or "").upper() == "UNIQUE" else ""
+            is_unique = str(idx.get("UNIQUENESS") or idx.get("uniqueness") or "").upper() == "UNIQUE"
+            # Skip indexes automatically backed by PRIMARY KEY / UNIQUE constraints in PostgreSQL
+            if idx_name in constraint_backed_names or (is_unique and tuple(idx_cols) in constraint_backed_col_tuples):
+                continue
+            unique = "UNIQUE " if is_unique else ""
             ddl_blocks.append(f"CREATE {unique}INDEX {idx_name} ON {qualified} ({', '.join(idx_cols)});")
 
         ddl_blocks.extend(comment_stmts)
@@ -625,6 +652,17 @@ class OracleLiftShiftAdapter(OracleToPostgresAdapter):
 
     source_dialect = "oracle"
     target_dialect = "oracle"
+
+    def generate_target_ddl(
+        self,
+        table_name: str,
+        columns: List[Dict[str, Any]],
+        constraints: Optional[List[Dict[str, Any]]] = None,
+        indexes: Optional[List[Dict[str, Any]]] = None,
+        schema_name: Optional[str] = None,
+        table_comment: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        raise NotImplementedError("Target DDL generation for Oracle is not supported.")
 
     def map_datatype(
         self,

@@ -445,28 +445,49 @@ export class ChatComponent implements OnInit, OnChanges, OnDestroy, AfterViewIni
     }
     if (this.ownsActiveForegroundStream) {
       const orphanedJobId = this.activeJobId;
+      const abortCtrl = this.abortController;
+      this.abortController = null;
+      const wasLoading = this.isLoading;
       this.foregroundStreamSeq++;
-      if (this.abortController) {
-        this.abortController.abort();
-        this.abortController = null;
-      }
-      if (orphanedJobId && this.isLoading && typeof this.restService.detachAiJob$ === 'function') {
-        this.restService.detachAiJob$(orphanedJobId).subscribe({ error: () => {} });
+      if (orphanedJobId && wasLoading && typeof this.restService.detachAiJob$ === 'function') {
         const startedAt = Date.now() - Math.max(0, this.elapsedTime) * 1000;
-        this.stateService.addBackgroundJob({
-          jobId: orphanedJobId,
-          sessionId: this.activeSessionId || this.stateService.getSessionId(),
-          promptPreview: this.activePromptPreview || 'Background task',
-          repo: this.activeRepo || undefined,
-          branch: this.activeBranch || undefined,
-          startedAt,
-          elapsedSeconds: this.elapsedTime,
-          status: 'running',
-          currentStatus: this.currentStatus || 'Running in background...',
-          fullText: '',
-          error: null,
-          insertedToChat: false
+        const sessionId = this.activeSessionId || this.stateService.getSessionId();
+        const promptPreview = this.activePromptPreview || 'Background task';
+        const repo = this.activeRepo || undefined;
+        const branch = this.activeBranch || undefined;
+        const elapsedSeconds = this.elapsedTime;
+        const currentStatus = this.currentStatus || 'Running in background...';
+        // Detach on the server BEFORE aborting the foreground stream so the server
+        // does not cancel the job upon disconnect.
+        this.restService.detachAiJob$(orphanedJobId).subscribe({
+          next: () => {
+            if (abortCtrl) abortCtrl.abort();
+            this.stateService.addBackgroundJob({
+              jobId: orphanedJobId,
+              sessionId,
+              promptPreview,
+              repo,
+              branch,
+              startedAt,
+              elapsedSeconds,
+              status: 'running',
+              currentStatus,
+              fullText: '',
+              error: null,
+              insertedToChat: false
+            });
+          },
+          error: (err) => {
+            if (abortCtrl) abortCtrl.abort();
+            this.snackBar.open(
+              `Could not move active task to background: ${err?.error?.error || err?.message || 'Unknown error'}`,
+              'Dismiss',
+              { duration: 5000 }
+            );
+          }
         });
+      } else if (abortCtrl) {
+        abortCtrl.abort();
       }
       this.isLoading = false;
       this.activeJobId = null;
@@ -724,6 +745,9 @@ export class ChatComponent implements OnInit, OnChanges, OnDestroy, AfterViewIni
                 try {
                   const parsed: AiFileChange = JSON.parse(rawJson);
                   if (parsed && parsed.path) {
+                    if (!parsed.branch && this.activeBranch) {
+                      parsed.branch = this.activeBranch;
+                    }
                     appendStreamFileChange(parsed);
                     this.stateService.notifyAiFileChanged(parsed);
                   }
@@ -1326,7 +1350,27 @@ export class ChatComponent implements OnInit, OnChanges, OnDestroy, AfterViewIni
 
   public cancelBackgroundJob(jobId: string): void {
     if (typeof this.restService.cancelAiJob$ === 'function') {
-      this.restService.cancelAiJob$(jobId).subscribe({ error: () => {} });
+      this.restService.cancelAiJob$(jobId)
+        .pipe(takeUntil(this.unsubscribe$))
+        .subscribe({
+          next: () => {
+            this.stateService.updateBackgroundJob(jobId, {
+              status: 'cancelled',
+              currentStatus: 'Cancelled'
+            });
+            this.detectViewChanges();
+          },
+          error: (err) => {
+            this.snackBar.open(
+              `Failed to cancel background task: ${err?.error?.error || err?.message || 'Unknown error'}`,
+              'Dismiss',
+              { duration: 5000 }
+            );
+            this.ensureBackgroundPollerRunning();
+            this.detectViewChanges();
+          }
+        });
+      return;
     }
     this.stateService.updateBackgroundJob(jobId, {
       status: 'cancelled',

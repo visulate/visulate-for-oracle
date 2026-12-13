@@ -1217,7 +1217,8 @@ describe('MonacoComponent - New File Creation', () => {
       expect(component.newBranchPullRebase).toBe(true);
       expect(switchSpy).toHaveBeenCalledWith('rental-portal', 'feat/next-step', true, {
         baseBranch: 'main',
-        pullRebase: true
+        pullRebase: true,
+        remote: 'origin'
       });
       expect(component.currentBranch).toBe('feat/next-step');
 
@@ -1356,6 +1357,75 @@ describe('MonacoComponent - New File Creation', () => {
 
       expect(component.viewMode).toBe('editor');
       expect(component.selectedFilePath).toBe('README.md');
+    });
+
+    it('should preserve unsaved Markdown edits when switching to Split and returning from Projects', () => {
+      component.selectedRepoFolder = 'repo-a';
+      component.projectId = 'repo-a';
+      const tab = (component as any).ensureTabEntry('repo-a', 'README.md');
+      tab.content = '# Original';
+      tab.savedContent = '# Original';
+      tab.loaded = true;
+      component.activeTabKey = tab.key;
+      component.selectedFilePath = 'README.md';
+      component.activeFileContent = '# Original';
+      component.viewMode = 'editor';
+
+      // Simulate user typing in Monaco editor before clicking Split
+      (component as any).monacoEditor = {
+        getValue: () => '# Unsaved Heading',
+        layout: () => {},
+        dispose: () => {}
+      };
+      component.setMdViewMode('split');
+      expect(component.activeFileContent).toBe('# Unsaved Heading');
+      expect(tab.content).toBe('# Unsaved Heading');
+      expect(tab.isDirty).toBe(true);
+
+      // Switching to migration and back to editor must restore dirty buffer rather than reloading from disk
+      const loadSpy = spyOn(component, 'loadFileContent');
+      component.toggleViewMode('migration');
+      component.toggleViewMode('editor');
+      expect(loadSpy).not.toHaveBeenCalled();
+      expect(tab.isDirty).toBe(true);
+    });
+
+    it('should reject stale file responses from another repository with the same path and invalidate clean tabs on branch switch', () => {
+      const repoAResponse$ = new Subject<any>();
+      mockRestService.getGitFile$.and.callFake((repo: string) => {
+        if (repo === 'repo-a') return repoAResponse$.asObservable();
+        return of({ content: '# Repo B README' });
+      });
+
+      component.selectedRepoFolder = 'repo-a';
+      component.projectId = 'repo-a';
+      component.viewMode = 'editor';
+      const tabA = (component as any).ensureTabEntry('repo-a', 'README.md');
+      component.activeTabKey = tabA.key;
+      component.selectedFilePath = 'README.md';
+      component.loadFileContent();
+
+      // Switch to repo-b README.md before repo-a resolves
+      component.selectedRepoFolder = 'repo-b';
+      component.projectId = 'repo-b';
+      const tabB = (component as any).ensureTabEntry('repo-b', 'README.md');
+      component.activeTabKey = tabB.key;
+      component.selectedFilePath = 'README.md';
+      component.loadFileContent();
+      expect(component.activeFileContent).toBe('# Repo B README');
+
+      // Stale repo-a response arrives — must NOT overwrite active editor showing repo-b
+      repoAResponse$.next({ content: '# Repo A README' });
+      repoAResponse$.complete();
+      expect(component.activeFileContent).toBe('# Repo B README');
+
+      // Switching branches on repo-b must invalidate clean tab buffers
+      component.currentBranch = 'main';
+      mockRestService.switchGitBranch$ = jasmine.createSpy('switchGitBranch$').and.returnValue(of({ success: true }));
+      spyOn(component, 'loadBranches');
+      spyOn(component, 'loadProjectFiles');
+      component.onBranchChange('feature/new');
+      expect(tabB.loaded).toBe(false);
     });
   });
 });

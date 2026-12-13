@@ -1242,12 +1242,18 @@ function normalizeTableMetadataRows(constraintRows, indexRows) {
         CONSTRAINT_TYPE: row.CONSTRAINT_TYPE,
         search_condition: row.SEARCH_CONDITION || null,
         delete_rule: row.DELETE_RULE || null,
+        ref_owner: row.REF_OWNER || null,
         ref_table: row.REF_TABLE || null,
-        columns: []
+        columns: [],
+        ref_columns: []
       });
     }
+    const entry = conMap.get(row.CONSTRAINT_NAME);
     if (row.COLUMN_NAME) {
-      conMap.get(row.CONSTRAINT_NAME).columns.push(row.COLUMN_NAME);
+      entry.columns.push(row.COLUMN_NAME);
+    }
+    if (row.REF_COLUMN_NAME) {
+      entry.ref_columns.push(row.REF_COLUMN_NAME);
     }
   }
 
@@ -1335,13 +1341,17 @@ async function collectTableMigrationMetadata(db, owner, tableName) {
                   END AS "DELETE_RULE",
                   att.attname AS "COLUMN_NAME",
                   u.ord AS "POSITION",
-                  refcls.relname AS "REF_TABLE"
+                  refns.nspname AS "REF_OWNER",
+                  refcls.relname AS "REF_TABLE",
+                  refatt.attname AS "REF_COLUMN_NAME"
            FROM pg_catalog.pg_constraint con
            JOIN pg_catalog.pg_class cls ON cls.oid = con.conrelid
            JOIN pg_catalog.pg_namespace ns ON ns.oid = cls.relnamespace
            LEFT JOIN pg_catalog.pg_class refcls ON refcls.oid = con.confrelid
+           LEFT JOIN pg_catalog.pg_namespace refns ON refns.oid = refcls.relnamespace
            LEFT JOIN LATERAL unnest(con.conkey) WITH ORDINALITY AS u(attnum, ord) ON true
            LEFT JOIN pg_catalog.pg_attribute att ON att.attrelid = cls.oid AND att.attnum = u.attnum
+           LEFT JOIN pg_catalog.pg_attribute refatt ON refatt.attrelid = con.confrelid AND refatt.attnum = con.confkey[u.ord]
            WHERE ns.nspname = $1 AND cls.relname = $2
              AND con.contype IN ('p', 'u', 'f', 'c')
            ORDER BY con.conname, u.ord`,
@@ -1429,12 +1439,16 @@ async function collectTableMigrationMetadata(db, owner, tableName) {
                 con.delete_rule AS "DELETE_RULE",
                 cc.column_name AS "COLUMN_NAME",
                 cc.position AS "POSITION",
-                rcon.table_name AS "REF_TABLE"
+                rcon.owner AS "REF_OWNER",
+                rcon.table_name AS "REF_TABLE",
+                rcc.column_name AS "REF_COLUMN_NAME"
          FROM dba_constraints con
          LEFT JOIN dba_cons_columns cc
            ON cc.owner = con.owner AND cc.constraint_name = con.constraint_name
          LEFT JOIN dba_constraints rcon
            ON rcon.owner = con.r_owner AND rcon.constraint_name = con.r_constraint_name
+         LEFT JOIN dba_cons_columns rcc
+           ON rcc.owner = rcon.owner AND rcc.constraint_name = rcon.constraint_name AND rcc.position = cc.position
          WHERE con.owner = :owner AND con.table_name = :table_name
            AND con.constraint_type IN ('P', 'U', 'R', 'C')
          ORDER BY con.constraint_name, cc.position`,

@@ -501,3 +501,100 @@ async def test_code_review_security_and_logic_regressions(tmp_path, monkeypatch)
     )
     issues = _check_design_consistency(str(repo_dir), [])
     assert any(i["rule"] == "MISSING_MANIFEST_DOC" for i in issues)
+
+
+@pytest.mark.asyncio
+async def test_copilot_pr_review_regressions(tmp_path, monkeypatch):
+    import json
+    import os
+    import stat
+    from common.jobs import dedupe_root_synthesis_text
+    from common.repo_tools import rename_repo_file
+    from common.context import ui_context_var
+    from migration_agent.agent import _read_manifest
+    from migration_agent.engine import OracleToPostgresAdapter, OracleLiftShiftAdapter
+
+    # 1. Partially overlapping synthesis with new conclusions must be preserved
+    streamed = (
+        "### Executive Summary\n"
+        "The RNTMGR2 schema manages residential rental properties, leases, tenants, and billing ledgers.\n"
+        "- PR_PROPERTIES stores property metadata and ownership.\n"
+    )
+    with_blocker = (
+        streamed
+        + "\n### Critical Migration Blocker\n"
+        + "Table PR_DOCUMENTS contains a LONG RAW column that requires manual binary migration before cutover.\n"
+    )
+    assert dedupe_root_synthesis_text(with_blocker, streamed) == with_blocker
+
+    # 2. Symlinked program.json must be rejected by _read_manifest
+    outside_json = tmp_path / "secret.json"
+    outside_json.write_text('{"secret": true}', encoding="utf-8")
+    proj_dir = tmp_path / "repo" / "docs" / "projects" / "demo"
+    proj_dir.mkdir(parents=True)
+    os.symlink(str(outside_json), str(proj_dir / "program.json"))
+    with pytest.raises(ValueError):
+        _read_manifest(str(proj_dir))
+
+    # 3. DDL: normalize CHECK identifiers, exclude PK-backed indexes, preserve FK ref_owner & ref_columns
+    adapter = OracleToPostgresAdapter()
+    ddl = adapter.generate_target_ddl(
+        table_name="ORDER_ITEMS",
+        schema_name="app",
+        columns=[
+            {"COLUMN_NAME": "ITEM_ID", "DATA_TYPE": "NUMBER", "DATA_PRECISION": 10, "DATA_SCALE": 0, "NULLABLE": "N"},
+            {"COLUMN_NAME": "PARENT_ID", "DATA_TYPE": "NUMBER", "DATA_PRECISION": 10, "DATA_SCALE": 0, "NULLABLE": "N"},
+            {"COLUMN_NAME": "PRICE", "DATA_TYPE": "NUMBER", "DATA_PRECISION": 10, "DATA_SCALE": 2, "NULLABLE": "N"},
+            {"COLUMN_NAME": "STATUS", "DATA_TYPE": "VARCHAR2", "DATA_LENGTH": 20, "NULLABLE": "N"},
+        ],
+        constraints=[
+            {"CONSTRAINT_NAME": "PK_ORDER_ITEMS", "CONSTRAINT_TYPE": "P", "columns": ["ITEM_ID"]},
+            {
+                "CONSTRAINT_NAME": "FK_ORDER_PARENT",
+                "CONSTRAINT_TYPE": "R",
+                "columns": ["PARENT_ID"],
+                "ref_owner": "CORE",
+                "ref_table": "ORDERS",
+                "ref_columns": ["ID"],
+            },
+            {
+                "CONSTRAINT_NAME": "CHK_PRICE_STATUS",
+                "CONSTRAINT_TYPE": "C",
+                "search_condition": "\"PRICE\" >= 0 AND \"STATUS\" IN ('OPEN', '\"QUOTED\"')",
+            },
+        ],
+        indexes=[
+            {"INDEX_NAME": "PK_ORDER_ITEMS", "UNIQUENESS": "UNIQUE", "columns": ["ITEM_ID"]},
+            {"INDEX_NAME": "IDX_ORDER_ITEMS_PARENT", "UNIQUENESS": "NONUNIQUE", "columns": ["PARENT_ID"]},
+        ],
+    )["ddl"]
+    assert "REFERENCES core.orders (id)" in ddl
+    assert "CHECK (price >= 0 AND status IN ('OPEN', '\"QUOTED\"'))" in ddl
+    assert "CREATE UNIQUE INDEX pk_order_items" not in ddl
+    assert "CREATE INDEX idx_order_items_parent" in ddl
+
+    # 4. OracleLiftShiftAdapter rejects unsupported Oracle DDL generation explicitly
+    with pytest.raises(NotImplementedError):
+        OracleLiftShiftAdapter().generate_target_ddl(table_name="T", columns=[])
+
+    # 5. rename_repo_file preserves raw binary bytes and executable permissions
+    bin_repo = tmp_path / "bin-repo"
+    bin_repo.mkdir()
+    src_bin = bin_repo / "tool.bin"
+    raw_payload = b"\x89PNG\r\n\x1a\n\x00\xff\xfe\xfdexecutable"
+    src_bin.write_bytes(raw_payload)
+    os.chmod(src_bin, 0o755)
+
+    monkeypatch.setenv("GIT_REPOS_DIR", str(tmp_path))
+    monkeypatch.setenv("GIT_MODE", "local")
+    tok = ui_context_var.set({"projectId": "bin-repo"})
+    try:
+        res = json.loads(await rename_repo_file("tool.bin", "moved/tool.bin"))
+        assert res.get("success") is True
+    finally:
+        ui_context_var.reset(tok)
+
+    dst_bin = bin_repo / "moved" / "tool.bin"
+    assert not src_bin.exists()
+    assert dst_bin.read_bytes() == raw_payload
+    assert stat.S_IMODE(dst_bin.stat().st_mode) & 0o111 == 0o111

@@ -41,19 +41,26 @@ def dedupe_root_synthesis_text(candidate_text: str, streamed_text: str) -> str:
     if norm_cand in norm_streamed:
         return ""
 
-    # 2. Candidate wraps or embeds a large chunk of the already-streamed response
-    if len(norm_streamed) >= 80 and norm_streamed[:120] in norm_cand:
-        return ""
+    # 2. Candidate wraps the full already-streamed response with only a short intro/outro wrapper
+    #    (preserve candidate if it appends substantial new conclusions/findings)
+    if len(norm_streamed) >= 80 and norm_streamed in norm_cand:
+        extra_chars = len(norm_cand) - len(norm_streamed)
+        if extra_chars < 80:
+            return ""
+        return candidate_text
 
     # 3. Line/sentence-level overlap check for paraphrased/lightly-edited full repeats
+    #    Only suppress when virtually all significant lines are already present (no substantial new conclusions).
     cand_lines = [
         _normalize_ws(re.sub(r"^[#>*\-\d.\s`]+", "", line))
         for line in candidate_text.splitlines()
     ]
     significant_lines = [ln for ln in cand_lines if len(ln) >= 28]
     if significant_lines:
-        matched = sum(1 for ln in significant_lines if ln in norm_streamed)
-        if (matched / len(significant_lines)) >= 0.45:
+        unmatched = [ln for ln in significant_lines if ln not in norm_streamed]
+        matched_ratio = (len(significant_lines) - len(unmatched)) / len(significant_lines)
+        unmatched_chars = sum(len(ln) for ln in unmatched)
+        if matched_ratio >= 0.75 and unmatched_chars < 80:
             return ""
 
     # 4. Word-shingle (6-gram) overlap check for multi-paragraph repeats with minor reformatting
@@ -68,7 +75,7 @@ def dedupe_root_synthesis_text(candidate_text: str, streamed_text: str) -> str:
         ]
         if cand_shingles:
             overlap = sum(1 for s in cand_shingles if s in streamed_shingles) / len(cand_shingles)
-            if overlap >= 0.35:
+            if overlap >= 0.75 and len(norm_cand) <= len(norm_streamed) * 1.15:
                 return ""
 
     return candidate_text

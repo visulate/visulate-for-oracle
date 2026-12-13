@@ -10,11 +10,16 @@ refactoring programs) across three explicit gated phases:
 """
 
 import asyncio
+import contextlib
+import hashlib
 import json
 import logging
 import os
+import random
 import re
 import subprocess
+import tempfile
+import time
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
@@ -107,8 +112,56 @@ def _current_git_branch(repo_dir: str) -> str:
     return ""
 
 
+def _repo_lock_path(repo_dir: str, lock_name: str) -> str:
+    """Matches api-server/services/gitService.js getRepoLockPath() so Python & Node share the exact same lock file."""
+    git_dir = os.path.join(repo_dir, ".git")
+    if os.path.isdir(git_dir):
+        return os.path.join(git_dir, f".visulate-{lock_name}.lock")
+    digest = hashlib.sha256(os.path.abspath(repo_dir).encode("utf-8")).hexdigest()[:16]
+    return os.path.join(tempfile.gettempdir(), f"visulate-{lock_name}-{digest}.lock")
+
+
+@contextlib.contextmanager
+def _with_manifest_lock(repo_dir: str, slug: str, timeout_s: float = 15.0, stale_s: float = 30.0):
+    """Cross-process exclusive file lock matching api-server's withFileLock (O_CREAT | O_EXCL)."""
+    lock_path = _repo_lock_path(repo_dir, f"program-{slug}")
+    deadline = time.monotonic() + timeout_s
+    acquired = False
+    while not acquired:
+        try:
+            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            try:
+                os.write(fd, json.dumps({"pid": os.getpid(), "acquiredAt": int(time.time() * 1000)}).encode("utf-8"))
+            finally:
+                os.close(fd)
+            acquired = True
+        except FileExistsError:
+            try:
+                st = os.stat(lock_path)
+                if (time.time() - st.st_mtime) > stale_s:
+                    try:
+                        os.unlink(lock_path)
+                    except OSError:
+                        pass
+                    continue
+            except FileNotFoundError:
+                continue
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Timed out waiting for repository lock: {os.path.basename(lock_path)}")
+            time.sleep(0.025 + random.uniform(0.0, 0.015))
+    try:
+        yield
+    finally:
+        try:
+            os.unlink(lock_path)
+        except OSError:
+            pass
+
+
 def _read_manifest(proj_dir: str) -> Dict[str, Any]:
-    manifest_path = os.path.join(proj_dir, "program.json")
+    if not os.path.isdir(proj_dir):
+        return {}
+    _, manifest_path = _safe_repo_target(proj_dir, "program.json")
     if not os.path.isfile(manifest_path):
         return {}
     with open(manifest_path, "r", encoding="utf-8") as fh:
@@ -117,8 +170,8 @@ def _read_manifest(proj_dir: str) -> Dict[str, Any]:
 
 def _write_manifest(proj_dir: str, manifest: Dict[str, Any]) -> None:
     os.makedirs(proj_dir, exist_ok=True)
+    _, manifest_path = _safe_repo_target(proj_dir, "program.json")
     manifest["updatedAt"] = datetime.now(timezone.utc).isoformat()
-    manifest_path = os.path.join(proj_dir, "program.json")
     tmp_path = os.path.join(proj_dir, f".program.json.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     with open(tmp_path, "w", encoding="utf-8") as fh:
         json.dump(manifest, fh, indent=2)
@@ -303,17 +356,10 @@ async def run_deterministic_db_assessment(
         markdown = render_assessment_markdown(assessment)
 
         repo_dir, proj_dir, slug = _resolve_project_dir(program_repo, program_slug)
-        artifacts_dir = os.path.join(proj_dir, "03-artifacts")
-        os.makedirs(artifacts_dir, exist_ok=True)
-
-        safe_schema = re.sub(r"[^a-zA-Z0-9_-]+", "_", schema.lower())
-        md_name = f"db-assessment-{safe_schema}.md"
-        json_name = f"db-assessment-{safe_schema}.json"
-        md_path = os.path.join(artifacts_dir, md_name)
-        json_path = os.path.join(artifacts_dir, json_name)
-
-        rel_md = os.path.relpath(md_path, repo_dir).replace("\\", "/")
-        rel_json = os.path.relpath(json_path, repo_dir).replace("\\", "/")
+        safe_schema = re.sub(r"[^a-zA-Z0-9_-]+", "_", schema.lower()) or "schema"
+        rel_md, md_path = _safe_repo_target(repo_dir, f"{PROJECT_ROOT_REL}/{slug}/03-artifacts/db-assessment-{safe_schema}.md")
+        rel_json, json_path = _safe_repo_target(repo_dir, f"{PROJECT_ROOT_REL}/{slug}/03-artifacts/db-assessment-{safe_schema}.json")
+        os.makedirs(os.path.dirname(md_path), exist_ok=True)
         write_text_tracked(md_path, markdown, repo=program_repo, rel_path=rel_md)
         write_text_tracked(json_path, json.dumps(assessment, indent=2) + "\n", repo=program_repo, rel_path=rel_json)
         report_progress(f"Saved deterministic DB assessment to {program_repo}/{rel_md}")
@@ -364,11 +410,9 @@ async def scan_linked_codebases(
         inventory = analyze_codebase_footprint(entries, adapter)
         markdown = render_codebase_inventory_markdown(inventory)
 
-        repo_dir, proj_dir, _ = _resolve_project_dir(program_repo, program_slug)
-        artifacts_dir = os.path.join(proj_dir, "03-artifacts")
-        os.makedirs(artifacts_dir, exist_ok=True)
-        md_path = os.path.join(artifacts_dir, "codebase-inventory.md")
-        rel_md = os.path.relpath(md_path, repo_dir).replace("\\", "/")
+        repo_dir, proj_dir, slug = _resolve_project_dir(program_repo, program_slug)
+        rel_md, md_path = _safe_repo_target(repo_dir, f"{PROJECT_ROOT_REL}/{slug}/03-artifacts/codebase-inventory.md")
+        os.makedirs(os.path.dirname(md_path), exist_ok=True)
         write_text_tracked(md_path, markdown, repo=program_repo, rel_path=rel_md)
         report_progress(f"Saved codebase inventory to {program_repo}/{rel_md}")
         return json.dumps({"savedMarkdown": rel_md, "inventory": inventory}, indent=2)
@@ -525,33 +569,40 @@ async def write_project_document(
         if os.path.commonpath([proj_dir, full_path]) != proj_dir or full_path == proj_dir:
             return json.dumps({"error": "Document path escapes project folder."})
         write_text_tracked(full_path, content.rstrip() + "\n", repo=program_repo, rel_path=rel_to_repo)
-        manifest = _read_manifest(proj_dir)
-        if manifest:
-            gates = manifest.setdefault("gates", {})
-            req_gate = gates.setdefault("requirements", {"status": "draft"})
-            des_gate = gates.setdefault("design", {"status": "locked", "docs": []})
 
-            if register_as == "requirements":
-                req_gate["docPath"] = rel_to_repo
-            elif register_as == "install_guide":
-                manifest["installGuidePath"] = rel_to_repo
-            elif register_as == "implementation_plan":
-                des_gate["planPath"] = rel_to_repo
-            elif register_as == "data_migration_plan":
-                des_gate["dataMigrationPlanPath"] = rel_to_repo
-            elif register_as == "design_doc":
-                docs = des_gate.setdefault("docs", [])
-                existing = next((d for d in docs if d.get("path") == rel_to_repo), None)
-                if existing:
-                    if title:
-                        existing["title"] = title
-                else:
-                    docs.append({
-                        "title": title or os.path.basename(clean_doc),
-                        "path": rel_to_repo,
-                        "status": "draft",
-                    })
-            _write_manifest(proj_dir, manifest)
+        def _update_manifest_locked() -> None:
+            with _with_manifest_lock(repo_dir, slug):
+                manifest = _read_manifest(proj_dir)
+                if not manifest:
+                    return
+                gates = manifest.setdefault("gates", {})
+                req_gate = gates.setdefault("requirements", {"status": "draft"})
+                des_gate = gates.setdefault("design", {"status": "locked", "docs": []})
+
+                if register_as == "requirements":
+                    req_gate["docPath"] = rel_to_repo
+                elif register_as == "install_guide":
+                    manifest["installGuidePath"] = rel_to_repo
+                elif register_as == "implementation_plan":
+                    des_gate["planPath"] = rel_to_repo
+                elif register_as == "data_migration_plan":
+                    des_gate["dataMigrationPlanPath"] = rel_to_repo
+                elif register_as == "design_doc":
+                    docs = des_gate.setdefault("docs", [])
+                    existing = next((d for d in docs if d.get("path") == rel_to_repo), None)
+                    if existing:
+                        if title:
+                            existing["title"] = title
+                    else:
+                        docs.append({
+                            "title": title or os.path.basename(clean_doc),
+                            "path": rel_to_repo,
+                            "status": "draft",
+                        })
+                _write_manifest(proj_dir, manifest)
+
+        if register_as:
+            await asyncio.to_thread(_update_manifest_locked)
 
         report_progress(f"Wrote deliverable {program_repo}/{rel_to_repo}")
         return json.dumps({
@@ -577,40 +628,48 @@ async def upsert_work_packages(
     scope (list of tags like ['schema', 'data-migration', 'backend']), and dependsOn (list of wp ids).
     """
     try:
-        repo_dir, proj_dir, _ = _resolve_project_dir(program_repo, program_slug)
-        manifest = _read_manifest(proj_dir)
-        if not manifest:
+        repo_dir, proj_dir, slug = _resolve_project_dir(program_repo, program_slug)
+
+        def _upsert_locked() -> Optional[List[Dict[str, Any]]]:
+            with _with_manifest_lock(repo_dir, slug):
+                manifest = _read_manifest(proj_dir)
+                if not manifest:
+                    return None
+
+                existing_list = manifest.get("workPackages", [])
+                by_id = {wp.get("id"): wp for wp in existing_list if wp.get("id")}
+                order = [wp.get("id") for wp in existing_list if wp.get("id")]
+
+                for raw in packages:
+                    wp_id = str(raw.get("id") or "").strip()
+                    if not wp_id:
+                        continue
+                    merged = dict(by_id.get(wp_id, {}))
+                    merged.update({
+                        "id": wp_id,
+                        "title": raw.get("title", merged.get("title", wp_id)),
+                        "summary": raw.get("summary", merged.get("summary", "")),
+                        "designDoc": raw.get("designDoc", merged.get("designDoc", "")),
+                        "specPath": raw.get("specPath", merged.get("specPath", "")),
+                        "targetRepo": raw.get("targetRepo", merged.get("targetRepo", program_repo)),
+                        "branch": raw.get("branch", merged.get("branch", f"feat/{wp_id}")),
+                        "status": raw.get("status", merged.get("status", "pending")),
+                        "scope": raw.get("scope", merged.get("scope", [])),
+                        "dependsOn": raw.get("dependsOn", merged.get("dependsOn", [])),
+                    })
+                    by_id[wp_id] = merged
+                    if wp_id not in order:
+                        order.append(wp_id)
+
+                manifest["workPackages"] = [by_id[i] for i in order]
+                _write_manifest(proj_dir, manifest)
+                return manifest["workPackages"]
+
+        updated_wps = await asyncio.to_thread(_upsert_locked)
+        if updated_wps is None:
             return json.dumps({"error": "program.json not found for this project."})
-
-        existing_list = manifest.get("workPackages", [])
-        by_id = {wp.get("id"): wp for wp in existing_list if wp.get("id")}
-        order = [wp.get("id") for wp in existing_list if wp.get("id")]
-
-        for raw in packages:
-            wp_id = str(raw.get("id") or "").strip()
-            if not wp_id:
-                continue
-            merged = dict(by_id.get(wp_id, {}))
-            merged.update({
-                "id": wp_id,
-                "title": raw.get("title", merged.get("title", wp_id)),
-                "summary": raw.get("summary", merged.get("summary", "")),
-                "designDoc": raw.get("designDoc", merged.get("designDoc", "")),
-                "specPath": raw.get("specPath", merged.get("specPath", "")),
-                "targetRepo": raw.get("targetRepo", merged.get("targetRepo", program_repo)),
-                "branch": raw.get("branch", merged.get("branch", f"feat/{wp_id}")),
-                "status": raw.get("status", merged.get("status", "pending")),
-                "scope": raw.get("scope", merged.get("scope", [])),
-                "dependsOn": raw.get("dependsOn", merged.get("dependsOn", [])),
-            })
-            by_id[wp_id] = merged
-            if wp_id not in order:
-                order.append(wp_id)
-
-        manifest["workPackages"] = [by_id[i] for i in order]
-        _write_manifest(proj_dir, manifest)
         report_progress(f"Updated {len(packages)} work package(s) in {program_repo}/docs/projects/{program_slug}/program.json")
-        return json.dumps({"count": len(manifest["workPackages"]), "workPackages": manifest["workPackages"]}, indent=2)
+        return json.dumps({"count": len(updated_wps), "workPackages": updated_wps}, indent=2)
     except Exception as err:
         return json.dumps({"error": str(err)})
 

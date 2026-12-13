@@ -473,7 +473,7 @@ export class DbContentComponent implements OnInit, OnDestroy {
     const context = this.currentContext || this.state.getCurrentContext();
     const filter = (context && context.filter) ? context.filter : '*';
     const contextKey = (c: any) =>
-      `${c?.endpoint || ''}|${c?.owner || ''}|${c?.objectType || ''}|${c?.objectName || ''}`;
+      `${c?.endpoint || ''}|${c?.owner || ''}|${c?.objectType || ''}|${c?.objectName || ''}|${c?.filter || '*'}`;
     const startKey = contextKey(context);
     const isStillCurrent = () =>
       !this.isDestroyed && contextKey(this.currentContext || this.state.getCurrentContext()) === startKey;
@@ -494,7 +494,7 @@ export class DbContentComponent implements OnInit, OnDestroy {
         if (typeof this.state.setRefreshingDatabase === 'function') {
           this.state.setRefreshingDatabase(false);
         }
-        if (this.isDestroyed) {
+        if (this.isDestroyed || !isStillCurrent()) {
           return;
         }
         if (this.snackBar) {
@@ -516,7 +516,7 @@ export class DbContentComponent implements OnInit, OnDestroy {
       .pipe(takeUntil(this.unsubscribe$), finalize(markDone))
       .subscribe({
         next: (endpoints) => {
-          if (this.isDestroyed) return;
+          if (!isStillCurrent()) return;
           if (endpoints.databases.length > 0) {
             endpoints.setErrorMessage(null);
           } else {
@@ -526,7 +526,7 @@ export class DbContentComponent implements OnInit, OnDestroy {
           this.state.saveEndpoints(endpoints);
         },
         error: (error) => {
-          if (this.isDestroyed) return;
+          if (!isStillCurrent()) return;
           hadError = true;
           const endpoints = new EndpointListModel();
           endpoints.setErrorMessage('Failed to connect to API server: ' + error.message);

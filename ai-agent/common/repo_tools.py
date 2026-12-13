@@ -23,7 +23,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from common.config import resolve_repo_path
 from common.context import progress_callback_var, ui_context_var
-from common.file_changes import delete_file_tracked, write_text_tracked
+from common.file_changes import delete_file_tracked, emit_file_change, write_text_tracked
 
 logger = logging.getLogger(__name__)
 
@@ -409,10 +409,22 @@ async def rename_repo_file(old_path: str, new_path: str, repo: str = "") -> str:
         if os.path.exists(new_abs):
             return json.dumps({"error": f"Destination '{new_rel}' already exists in '{repo_name}'."})
 
-        with open(old_abs, "r", encoding="utf-8", errors="ignore") as fh:
-            content = fh.read()
-        write_text_tracked(new_abs, content, repo=repo_name, rel_path=new_rel, sanitize_escapes=False)
-        delete_file_tracked(old_abs, repo=repo_name, rel_path=old_rel)
+        # Read text preview only if non-binary so we can emit file-change notifications without rewriting bytes/mode
+        ext = os.path.splitext(old_abs)[1].lower()
+        preview_text = ""
+        if ext not in BINARY_EXTENSIONS:
+            try:
+                with open(old_abs, "rb") as fh:
+                    raw_bytes = fh.read()
+                if b"\x00" not in raw_bytes:
+                    preview_text = raw_bytes.decode("utf-8")
+            except (OSError, UnicodeDecodeError):
+                preview_text = ""
+
+        os.makedirs(os.path.dirname(new_abs), exist_ok=True)
+        shutil.move(old_abs, new_abs)
+        emit_file_change(repo=repo_name, rel_path=old_rel, before_content=preview_text, after_content="", action="deleted")
+        emit_file_change(repo=repo_name, rel_path=new_rel, before_content="", after_content=preview_text, action="created")
         _report(f"Renamed {old_rel} -> {new_rel} in {repo_name}")
         return json.dumps({
             "repo": repo_name,

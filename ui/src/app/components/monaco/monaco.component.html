@@ -688,13 +688,15 @@
       <!-- Multi-File Open Document Tab Bar -->
       <div *ngIf="openTabs.length > 0 && viewMode !== 'migration'" class="editor-tabs-bar" role="tablist" aria-label="Open documents">
         <div class="editor-tabs-scroll">
-          <div *ngFor="let tab of openTabs; trackBy: trackByTabKey"
+          <div *ngFor="let tab of openTabs; let i = index; trackBy: trackByTabKey"
             class="editor-tab"
             [class.active-editor-tab]="tab.key === activeTabKey"
             role="tab"
+            [attr.tabindex]="tab.key === activeTabKey ? 0 : -1"
             [attr.aria-selected]="tab.key === activeTabKey"
             [title]="tab.repo + '/' + tab.path + (tab.isDirty ? ' (unsaved)' : '')"
             (click)="activateTab(tab)"
+            (keydown)="onTabKeydown($event, i, tab)"
             (auxclick)="onTabAuxClick($event, tab)">
             <mat-icon class="tab-file-icon">{{ tab.isMarkdown ? 'article' : 'description' }}</mat-icon>
             <span class="tab-file-name">{{ tab.name }}</span>
