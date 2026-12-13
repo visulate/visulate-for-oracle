@@ -15,7 +15,7 @@ from typing import Optional
 from google.adk.agents import LlmAgent
 from google.adk.tools.function_tool import FunctionTool
 
-from common.config import resolve_repo_path
+from common.config import get_ai_model, resolve_repo_path
 from common.context import progress_callback_var, ui_context_var
 from common.file_changes import write_text_tracked
 from common.repo_tools import _safe_repo_target, list_repo_files, search_repo_files
@@ -253,7 +253,7 @@ def create_review_agent() -> LlmAgent:
     ]
 
     return LlmAgent(
-        model="gemini-flash-latest",
+        model=get_ai_model(),
         name="review_agent",
         description="Senior Architect & Code/Design Review Agent for reviewing Git branch changes, unused/redundant files, inconsistencies, and security vulnerabilities",
         instruction=SYSTEM_INSTRUCTION,

@@ -1,5 +1,6 @@
 import logging
 from google.adk.agents import LlmAgent
+from common.config import get_ai_model
 from common.tools import get_mcp_toolsets, create_save_memory_tool
 
 from common.context import progress_callback_var
@@ -59,7 +60,7 @@ def create_schema_comparison_agent() -> LlmAgent:
     progress_tool = FunctionTool(report_progress)
     save_memory_tool = create_save_memory_tool()
     return LlmAgent(
-        model="gemini-flash-latest",
+        model=get_ai_model(),
         name="schema_comparison_agent",
         description="Specialized agent for comparing database schemas, object counts, row counts, and grants",
         instruction=SYSTEM_INSTRUCTION,

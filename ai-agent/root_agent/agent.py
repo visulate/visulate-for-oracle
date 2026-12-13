@@ -2,6 +2,7 @@ import logging
 from google.adk.agents import LlmAgent
 from .remote_tool import create_remote_delegate_tool
 from comment_generator.agent import create_comment_generator_agent
+from common.config import get_ai_model
 from common.tools import (
     create_save_memory_tool,
     create_read_memory_tool,
@@ -78,7 +79,7 @@ def create_root_agent() -> LlmAgent:
 
     # 3. Create Root Agent
     root_agent = LlmAgent(
-        model="gemini-flash-latest",
+        model=get_ai_model(),
         name="visulate_root_agent",
         description="Pure orchestrator and architectural memory manager for Visulate AI microservices",
         instruction=SYSTEM_INSTRUCTION,

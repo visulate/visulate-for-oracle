@@ -4,7 +4,7 @@ import { TemplatePortal } from '@angular/cdk/portal';
 import { FormBuilder, FormGroup } from '@angular/forms';
 import { Subject } from 'rxjs';
 import { takeUntil } from 'rxjs/operators';
-import { StateService, BackgroundJobItem, AiFileChange } from '../../services/state.service';
+import { StateService, BackgroundJobItem, AiFileChange, ForegroundChatProgress, ActiveChatStreamController } from '../../services/state.service';
 import { RestService } from '../../services/rest.service';
 import { MatDialog } from '@angular/material/dialog';
 import { CredentialDialogComponent } from '../../components/credential-dialog/credential-dialog.component';
@@ -60,7 +60,15 @@ export class ChatComponent implements OnInit, OnChanges, OnDestroy, AfterViewIni
   private inFlightJobPolls = new Set<string>();
   private seenBgFileChanges = new Set<string>();
 
+  private static activeFullScreenOwner: ChatComponent | null = null;
+  private static pendingFullScreenOwner: ChatComponent | null = null;
+
   private abortController: AbortController | null = null;
+  private ownsActiveForegroundStream: boolean = false;
+  private readonly streamController: ActiveChatStreamController = {
+    cancel: () => this.cancelGeneration(),
+    moveToBackground: (isAuto?: boolean) => this.moveToBackground(isAuto)
+  };
   private unsubscribe$ = new Subject<void>();
 
   constructor(
@@ -224,10 +232,36 @@ export class ChatComponent implements OnInit, OnChanges, OnDestroy, AfterViewIni
 
 
   private detectViewChanges(): void {
-    this.cdr.detectChanges();
+    try {
+      this.cdr.detectChanges();
+    } catch (_) {}
     if (this.overlayViewRef && !this.overlayViewRef.destroyed) {
-      this.overlayViewRef.detectChanges();
+      try {
+        this.overlayViewRef.detectChanges();
+      } catch (_) {}
     }
+  }
+
+  private syncForegroundProgress(): void {
+    if (typeof this.stateService.setForegroundChatProgress === 'function') {
+      this.stateService.setForegroundChatProgress({
+        isLoading: this.isLoading,
+        currentStatus: this.currentStatus,
+        elapsedTime: this.elapsedTime,
+        formattedTime: this.formattedTime,
+        activeJobId: this.activeJobId,
+        isDetachingToBackground: this.isDetachingToBackground
+      });
+    }
+  }
+
+  private isHostVisible(): boolean {
+    const el: HTMLElement | null = this.hostElementRef?.nativeElement || null;
+    if (!el) return true;
+    if (typeof el.closest === 'function' && el.closest('[hidden]')) {
+      return false;
+    }
+    return el.offsetParent !== null;
   }
 
   ngOnInit(): void {
@@ -239,16 +273,58 @@ export class ChatComponent implements OnInit, OnChanges, OnDestroy, AfterViewIni
         }
       });
 
+    if (this.stateService.foregroundChatProgress$) {
+      this.stateService.foregroundChatProgress$
+        .pipe(takeUntil(this.unsubscribe$))
+        .subscribe((progress: ForegroundChatProgress) => {
+          if (!progress || this.ownsActiveForegroundStream) {
+            return;
+          }
+          this.isLoading = progress.isLoading;
+          this.currentStatus = progress.currentStatus;
+          this.elapsedTime = progress.elapsedTime;
+          this.formattedTime = progress.formattedTime;
+          this.activeJobId = progress.activeJobId;
+          this.isDetachingToBackground = progress.isDetachingToBackground;
+          this.detectViewChanges();
+        });
+    }
+
     this.stateService.isChatFullScreen$
       .pipe(takeUntil(this.unsubscribe$))
       .subscribe((isFullScreen: boolean) => {
-        this.isFullScreen = isFullScreen;
-        if (this.isFullScreen) {
+        if (isFullScreen) {
+          // Only one ChatComponent instance may own the fullscreen overlay at a time.
+          // Prevent a hidden instance (e.g. inactive Database/Application tab) from hijacking
+          // the overlay on top of the active streaming chat.
+          if (ChatComponent.activeFullScreenOwner && ChatComponent.activeFullScreenOwner !== this) {
+            return;
+          }
+          if (ChatComponent.pendingFullScreenOwner && ChatComponent.pendingFullScreenOwner !== this) {
+            return;
+          }
+          const isExplicitOwner = ChatComponent.pendingFullScreenOwner === this;
+          if (!isExplicitOwner && !this.isHostVisible()) {
+            return;
+          }
+          ChatComponent.activeFullScreenOwner = this;
+          ChatComponent.pendingFullScreenOwner = null;
+          this.isFullScreen = true;
           this.showFullScreen();
+          this.detectViewChanges();
         } else {
-          this.hideFullScreen();
+          ChatComponent.pendingFullScreenOwner = null;
+          const wasOwner = ChatComponent.activeFullScreenOwner === this;
+          if (wasOwner) {
+            ChatComponent.activeFullScreenOwner = null;
+          }
+          const hadOverlay = !!(this.overlayRef && this.overlayRef.hasAttached());
+          if (this.isFullScreen || wasOwner || hadOverlay) {
+            this.isFullScreen = false;
+            this.hideFullScreen();
+            this.detectViewChanges();
+          }
         }
-        this.detectViewChanges();
       });
 
     this.stateService.credentialsChanged$
@@ -278,7 +354,7 @@ export class ChatComponent implements OnInit, OnChanges, OnDestroy, AfterViewIni
 
   ngAfterViewInit() {
     this.portal = new TemplatePortal(this.chatTemplate, this.viewContainerRef);
-    if (this.isFullScreen) {
+    if (this.isFullScreen && ChatComponent.activeFullScreenOwner === this) {
       this.showFullScreen();
     } else {
       this.detectViewChanges(); // Fix initial "blank screen" by triggering CD for portal outlet
@@ -287,13 +363,8 @@ export class ChatComponent implements OnInit, OnChanges, OnDestroy, AfterViewIni
 
   private showFullScreen() {
     if (!this.portal) {
-      // If portal isn't initialized yet (e.g. initial load in fullscreen), 
+      // If portal isn't initialized yet (e.g. initial load in fullscreen),
       // wait until ngAfterViewInit runs.
-      return;
-    }
-
-    // Only attach fullscreen overlay if this chat component instance is currently visible
-    if (this.hostElementRef?.nativeElement && !this.hostElementRef.nativeElement.offsetParent && !document.body.classList.contains('chat-fullscreen-active')) {
       return;
     }
 
@@ -327,10 +398,12 @@ export class ChatComponent implements OnInit, OnChanges, OnDestroy, AfterViewIni
       this.overlayRef.detach();
     }
     this.overlayViewRef = null;
-    // Note: The template's [cdkPortalOutlet] will re-attach the portal automatically 
+    // Note: The template's [cdkPortalOutlet] will re-attach the portal automatically
     // because its *ngIf becomes true and we call detectViewChanges().
-    document.body.style.overflow = '';
-    document.body.classList.remove('chat-fullscreen-active');
+    if (!ChatComponent.activeFullScreenOwner) {
+      document.body.style.overflow = '';
+      document.body.classList.remove('chat-fullscreen-active');
+    }
     this.detectViewChanges();
     setTimeout(() => {
       this.detectViewChanges();
@@ -348,8 +421,22 @@ export class ChatComponent implements OnInit, OnChanges, OnDestroy, AfterViewIni
   }
 
   ngOnDestroy(): void {
+    if (ChatComponent.pendingFullScreenOwner === this) {
+      ChatComponent.pendingFullScreenOwner = null;
+    }
+    if (ChatComponent.activeFullScreenOwner === this) {
+      ChatComponent.activeFullScreenOwner = null;
+      document.body.style.overflow = '';
+      document.body.classList.remove('chat-fullscreen-active');
+    }
     if (this.isFullScreen) {
       this.stateService.toggleChatFullScreen(); // Reset global state if destroyed while active
+    }
+    if (this.ownsActiveForegroundStream) {
+      this.ownsActiveForegroundStream = false;
+      if (typeof this.stateService.clearActiveChatController === 'function') {
+        this.stateService.clearActiveChatController(this.streamController);
+      }
     }
     if (this.overlayRef) {
       this.overlayRef.dispose();
@@ -364,6 +451,7 @@ export class ChatComponent implements OnInit, OnChanges, OnDestroy, AfterViewIni
   private startTimer(initialElapsedSeconds: number = 0) {
     this.elapsedTime = initialElapsedSeconds;
     this.formattedTime = this.formatElapsed(this.elapsedTime);
+    this.syncForegroundProgress();
     this.stopTimer();
     this.timerInterval = setInterval(() => {
       this.elapsedTime++;
@@ -378,6 +466,7 @@ export class ChatComponent implements OnInit, OnChanges, OnDestroy, AfterViewIni
         this.moveToBackground(true);
         return;
       }
+      this.syncForegroundProgress();
       this.detectViewChanges();
     }, 1000);
   }
@@ -463,8 +552,14 @@ export class ChatComponent implements OnInit, OnChanges, OnDestroy, AfterViewIni
     this.activeBranch = this.currentContext?.branch || '';
 
     this.isLoading = true;
+    this.ownsActiveForegroundStream = true;
+    if (typeof this.stateService.registerActiveChatController === 'function') {
+      this.stateService.registerActiveChatController(this.streamController);
+    }
     this.currentStatus = null;
     this.chunkBuffer = '';
+    this.activeJobId = null;
+    this.isDetachingToBackground = false;
     this.startTimer();
     this.abortController = new AbortController();
 
@@ -554,10 +649,12 @@ export class ChatComponent implements OnInit, OnChanges, OnDestroy, AfterViewIni
                 }
               } else if (line.includes('▌STATUS:')) {
                 this.currentStatus = line.replace(/▌STATUS:\s*/g, '').trim();
+                this.syncForegroundProgress();
               } else if (line.includes('▌ERROR:')) {
                 const errorMsg = line.replace(/▌ERROR:\s*/g, '').trim();
                 this.stateService.updateLastMessage("Error: " + errorMsg);
                 this.isLoading = false;
+                this.syncForegroundProgress();
               } else {
                 const currentHistory = this.stateService.getChatHistory();
                 const lastMsg = currentHistory[currentHistory.length - 1];
@@ -616,11 +713,16 @@ export class ChatComponent implements OnInit, OnChanges, OnDestroy, AfterViewIni
             this.stateService.updateLastMessage(lastMsg.text + this.chunkBuffer);
           }
           this.isLoading = false;
+          this.ownsActiveForegroundStream = false;
+          if (typeof this.stateService.clearActiveChatController === 'function') {
+            this.stateService.clearActiveChatController(this.streamController);
+          }
           this.activeJobId = null;
           this.stopTimer();
           this.currentStatus = null;
           this.chunkBuffer = '';
           this.abortController = null;
+          this.syncForegroundProgress();
           this.detectViewChanges();
         });
       },
@@ -663,6 +765,7 @@ export class ChatComponent implements OnInit, OnChanges, OnDestroy, AfterViewIni
         this.zone.run(() => {
           if (streamSeq === this.foregroundStreamSeq) {
             this.activeJobId = jobId;
+            this.syncForegroundProgress();
             this.detectViewChanges();
           }
         });
@@ -688,9 +791,14 @@ export class ChatComponent implements OnInit, OnChanges, OnDestroy, AfterViewIni
       this.stateService.updateLastMessage("Error: " + errorMsg);
     }
     this.isLoading = false;
+    this.ownsActiveForegroundStream = false;
+    if (typeof this.stateService.clearActiveChatController === 'function') {
+      this.stateService.clearActiveChatController(this.streamController);
+    }
     this.activeJobId = null;
     this.currentStatus = null;
     this.abortController = null;
+    this.syncForegroundProgress();
     this.detectViewChanges();
   }
 
@@ -746,11 +854,16 @@ export class ChatComponent implements OnInit, OnChanges, OnDestroy, AfterViewIni
 
     // Unlock foreground input immediately
     this.isLoading = false;
+    this.ownsActiveForegroundStream = false;
+    if (typeof this.stateService.clearActiveChatController === 'function') {
+      this.stateService.clearActiveChatController(this.streamController);
+    }
     this.activeJobId = null;
     this.isDetachingToBackground = false;
     this.currentStatus = null;
     this.chunkBuffer = '';
     this.stopTimer();
+    this.syncForegroundProgress();
 
     // Register in shared Background Tasks tray
     this.stateService.addBackgroundJob(jobItem);
@@ -773,6 +886,12 @@ export class ChatComponent implements OnInit, OnChanges, OnDestroy, AfterViewIni
   }
 
   moveToBackground(isAuto: boolean = false): void {
+    if (!this.ownsActiveForegroundStream && this.isLoading) {
+      if (typeof this.stateService.moveActiveChatToBackground === 'function') {
+        this.stateService.moveActiveChatToBackground(isAuto);
+      }
+      return;
+    }
     if (!this.activeJobId || this.isDetachingToBackground) {
       return;
     }
@@ -786,6 +905,7 @@ export class ChatComponent implements OnInit, OnChanges, OnDestroy, AfterViewIni
     this.currentStatus = isAuto
       ? 'Automatically moving long-running task to background...'
       : 'Moving task to background...';
+    this.syncForegroundProgress();
     this.detectViewChanges();
 
     this.restService.detachAiJob$(jobId).subscribe({
@@ -800,6 +920,7 @@ export class ChatComponent implements OnInit, OnChanges, OnDestroy, AfterViewIni
         if (streamSeq !== this.foregroundStreamSeq) return;
         this.isDetachingToBackground = false;
         this.currentStatus = previousStatus;
+        this.syncForegroundProgress();
         this.snackBar.open(
           `Could not detach to background: ${err?.error?.error || err?.message || 'Unknown error'}`,
           'Dismiss',
@@ -1049,6 +1170,12 @@ export class ChatComponent implements OnInit, OnChanges, OnDestroy, AfterViewIni
   }
 
   cancelGeneration(): void {
+    if (!this.ownsActiveForegroundStream && this.isLoading) {
+      if (typeof this.stateService.cancelActiveChatStream === 'function') {
+        this.stateService.cancelActiveChatStream();
+      }
+      return;
+    }
     this.stopTimer();
     this.foregroundStreamSeq++;
     const jobIdToCancel = this.activeJobId;
@@ -1065,8 +1192,13 @@ export class ChatComponent implements OnInit, OnChanges, OnDestroy, AfterViewIni
       this.stateService.addMessage({ user: 'System', text: 'Generation cancelled by user.' });
     }
     this.isLoading = false;
+    this.ownsActiveForegroundStream = false;
+    if (typeof this.stateService.clearActiveChatController === 'function') {
+      this.stateService.clearActiveChatController(this.streamController);
+    }
     this.currentStatus = null;
     this.chunkBuffer = '';
+    this.syncForegroundProgress();
     this.detectViewChanges();
   }
 
@@ -1083,6 +1215,12 @@ export class ChatComponent implements OnInit, OnChanges, OnDestroy, AfterViewIni
 
 
   toggleFullScreen(): void {
+    const currentlyFullScreen = typeof this.stateService.getIsChatFullScreen === 'function'
+      ? this.stateService.getIsChatFullScreen()
+      : this.isFullScreen;
+    if (!currentlyFullScreen) {
+      ChatComponent.pendingFullScreenOwner = this;
+    }
     this.stateService.toggleChatFullScreen();
   }
 

@@ -1,5 +1,6 @@
 import logging
 from google.adk.agents import LlmAgent
+from common.config import get_ai_model
 from common.tools import get_mcp_toolsets
 
 from common.context import progress_callback_var
@@ -54,7 +55,7 @@ def create_nl2sql_agent() -> LlmAgent:
     save_memory_tool = create_save_memory_tool()
 
     return LlmAgent(
-        model="gemini-flash-latest",
+        model=get_ai_model(),
         name="nl2sql_agent",
         description="Specialized agent for Natural Language to SQL conversion and execution",
         instruction=SYSTEM_INSTRUCTION,

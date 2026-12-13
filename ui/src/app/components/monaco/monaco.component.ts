@@ -749,7 +749,12 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
         }
         if (setAsActive || repoName === this.selectedRepoFolder) {
           this.projectFiles = files;
-          this.applyFileFilter();
+          if (ws) {
+            this.filteredFiles = [...ws.filteredFiles];
+            this.fileTreeNodes = ws.treeNodes;
+          } else {
+            this.applyFileFilterForActiveOnly();
+          }
           const paramFile = this.route.snapshot.queryParams['file'];
           if (paramFile && this.projectFiles.includes(paramFile)) {
             this.selectedFilePath = paramFile;
@@ -2388,14 +2393,6 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
     this.restService.listGitFiles$(targetId).subscribe({
       next: (res) => {
         this.projectFiles = res.files || [];
-        if (ws) {
-          ws.files = [...this.projectFiles];
-          ws.loaded = true;
-          ws.loading = false;
-          this.applyFileFilterForWorkspace(ws);
-        }
-        this.applyFileFilter();
-
         const paramFile = this.route.snapshot.queryParams['file'];
         if (paramFile && this.projectFiles.includes(paramFile)) {
           this.selectedFilePath = paramFile;
@@ -2406,6 +2403,19 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
           }
         }
 
+        if (ws) {
+          ws.files = [...this.projectFiles];
+          ws.loaded = true;
+          ws.loading = false;
+          ws.dbMapData = this.dbMapData;
+          ws.gitFileStatusMap = { ...this.gitFileStatusMap };
+          this.applyFileFilterForWorkspace(ws);
+          this.filteredFiles = [...ws.filteredFiles];
+          this.fileTreeNodes = ws.treeNodes;
+        } else {
+          this.applyFileFilterForActiveOnly();
+        }
+
         this.loadDbMapData();
         this.loadBranches();
         this.loadGitStatus();
@@ -2414,6 +2424,7 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
         } else {
           this.isLoading = false;
         }
+        this.cdRef.detectChanges();
       },
       error: (err) => {
         if (ws) {
@@ -2442,8 +2453,25 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
             map[f.path] = f.status === '?' ? 'U' : f.status;
           }
         }
+        const prevKeys = Object.keys(this.gitFileStatusMap);
+        const nextKeys = Object.keys(map);
+        const statusMapChanged =
+          prevKeys.length !== nextKeys.length ||
+          nextKeys.some(k => this.gitFileStatusMap[k] !== map[k]);
         this.gitFileStatusMap = map;
-        this.rebuildFileTree();
+        const activeWs = this.selectedRepoFolder ? this.workspaceMap[this.selectedRepoFolder] : null;
+        if (activeWs) {
+          activeWs.gitStatus = status;
+          activeWs.gitFileStatusMap = { ...map };
+          activeWs.hasRemote = !!status?.hasRemote;
+        }
+        if (statusMapChanged) {
+          this.rebuildFileTree();
+        } else {
+          try {
+            this.cdRef.detectChanges();
+          } catch (_) { }
+        }
       },
       error: () => {
         this.gitStatus = null;
@@ -2783,7 +2811,7 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
     });
   }
 
-  public applyFileFilter(): void {
+  private applyFileFilterForActiveOnly(): void {
     if (!this.fileFilterQuery) {
       this.filteredFiles = [...this.projectFiles];
     } else {
@@ -2796,12 +2824,26 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
         return false;
       });
     }
+    this.rebuildFileTree();
+  }
+
+  public applyFileFilter(): void {
+    const activeRepo = this.selectedRepoFolder;
     for (const ws of Object.values(this.workspaceMap)) {
       if (ws.loaded) {
         this.applyFileFilterForWorkspace(ws);
       }
     }
-    this.rebuildFileTree();
+    const activeWs = activeRepo ? this.workspaceMap[activeRepo] : null;
+    if (activeWs && activeWs.loaded) {
+      this.filteredFiles = [...activeWs.filteredFiles];
+      this.fileTreeNodes = activeWs.treeNodes;
+      try {
+        this.cdRef.detectChanges();
+      } catch (_) { }
+      return;
+    }
+    this.applyFileFilterForActiveOnly();
   }
 
   public rebuildFileTree(): void {
@@ -2851,21 +2893,26 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
     gitFileStatusMap: Record<string, string>
   ): FileTreeNode[] {
     const root: FileTreeNode[] = [];
+    const rootMap = new Map<string, FileTreeNode>();
+    const childMaps = new WeakMap<FileTreeNode, Map<string, FileTreeNode>>();
     const isFiltering = !!this.fileFilterQuery;
+    const dbFiles = dbMapData?.files;
 
     for (const filePath of filePaths) {
       const parts = filePath.split('/');
       let currentLevel = root;
+      let currentMap = rootMap;
+      let currentPath = '';
 
       for (let i = 0; i < parts.length; i++) {
         const part = parts[i];
         const isFile = (i === parts.length - 1);
-        const currentPath = parts.slice(0, i + 1).join('/');
+        currentPath = currentPath ? `${currentPath}/${part}` : part;
 
-        let existingNode = currentLevel.find(node => node.name === part);
+        let existingNode = currentMap.get(part);
 
         if (!existingNode) {
-          const badges = isFile && dbMapData?.files?.[currentPath] ? dbMapData.files[currentPath] : undefined;
+          const badges = isFile && dbFiles?.[currentPath] ? dbFiles[currentPath] : undefined;
           const displayBadges = badges && badges.length > 0 ? badges.slice(0, 2) : undefined;
           const extraCount = badges && badges.length > 2 ? badges.length - 2 : 0;
           existingNode = {
@@ -2879,10 +2926,20 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
             gitStatus: isFile ? gitFileStatusMap[currentPath] : undefined
           };
           currentLevel.push(existingNode);
+          currentMap.set(part, existingNode);
+          if (!isFile) {
+            childMaps.set(existingNode, new Map<string, FileTreeNode>());
+          }
         }
 
         if (!isFile) {
           currentLevel = existingNode.children!;
+          let nextMap = childMaps.get(existingNode);
+          if (!nextMap) {
+            nextMap = new Map<string, FileTreeNode>();
+            childMaps.set(existingNode, nextMap);
+          }
+          currentMap = nextMap;
         }
       }
     }
@@ -2906,22 +2963,31 @@ export class MonacoComponent implements OnInit, AfterViewInit, OnDestroy {
   public loadDbMapData(): void {
     const targetId = this.selectedRepoFolder || this.projectId;
     if (!targetId) {
-      this.dbMapData = null;
-      this.rebuildFileTree();
+      if (this.dbMapData !== null) {
+        this.dbMapData = null;
+        this.rebuildFileTree();
+      }
       return;
     }
 
     if (typeof this.restService.getProjectCodeMap$ === 'function') {
       this.restService.getProjectCodeMap$(targetId, this.selectedDbConnection || undefined).subscribe({
         next: (mapData) => {
-          this.dbMapData = mapData || null;
+          const nextMap = mapData || null;
+          const hadMap = this.dbMapData !== null;
+          this.dbMapData = nextMap;
           this.updateCurrentFileDbObjects();
-          this.rebuildFileTree();
+          if (hadMap || (nextMap && nextMap.files && Object.keys(nextMap.files).length > 0)) {
+            this.rebuildFileTree();
+          }
         },
         error: () => {
+          const hadMap = this.dbMapData !== null;
           this.dbMapData = null;
           this.updateCurrentFileDbObjects();
-          this.rebuildFileTree();
+          if (hadMap) {
+            this.rebuildFileTree();
+          }
         }
       });
       return;

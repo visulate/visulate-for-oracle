@@ -1,5 +1,6 @@
 import logging
 from google.adk.agents import LlmAgent
+from common.config import get_ai_model
 from common.tools import get_mcp_toolsets
 from common.context import progress_callback_var
 
@@ -61,7 +62,7 @@ def create_object_analysis_agent() -> LlmAgent:
     progress_tool = FunctionTool(report_progress)
 
     return LlmAgent(
-        model="gemini-flash-latest",
+        model=get_ai_model(),
         name="object_analysis_agent",
         description="Specialized agent for deep architectural analysis of database objects",
         instruction=SYSTEM_INSTRUCTION,

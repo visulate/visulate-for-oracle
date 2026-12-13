@@ -5,7 +5,7 @@ from google.adk.agents import LlmAgent
 from google.adk.tools.function_tool import FunctionTool
 from google import genai
 
-from common.config import resolve_repo_path, ensure_memory_repo
+from common.config import get_ai_model, resolve_repo_path, ensure_memory_repo
 from common.context import progress_callback_var, session_id_var, stream_callback_var, ui_context_var
 from common.tools import get_mcp_toolsets
 from common.readme_builder import update_visulate_readme
@@ -311,7 +311,7 @@ def create_readme_generator_agent() -> LlmAgent:
     scan_tool = create_scan_readme_status_tool()
 
     return LlmAgent(
-        model="gemini-flash-latest",
+        model=get_ai_model(),
         name="readme_generator_agent",
         description="Specialized agent for creating, validating, and updating codebase README files using bottom-up traversal and indexed database dependency knowledge",
         instruction=SYSTEM_INSTRUCTION,

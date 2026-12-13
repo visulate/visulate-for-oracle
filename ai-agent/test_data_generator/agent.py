@@ -8,7 +8,7 @@ from google.adk.agents import LlmAgent
 from google.adk.tools.function_tool import FunctionTool
 
 from common.tools import get_mcp_toolsets
-from common.config import get_mcp_urls, resolve_repo_for_db, get_default_memory_repo_name
+from common.config import get_ai_model, get_mcp_urls, resolve_repo_for_db, get_default_memory_repo_name
 from common.readme_builder import update_visulate_readme
 from common.context import session_id_var, progress_callback_var, ui_context_var
 from common.utils import create_zip_archive
@@ -190,7 +190,7 @@ def create_test_data_generator_agent() -> LlmAgent:
     suite_tool = FunctionTool(generate_test_data_suite)
 
     return LlmAgent(
-        model="gemini-flash-latest",
+        model=get_ai_model(),
         name="test_data_generator_agent",
         description="Specialized agent for generating meaningful Oracle test data suites",
         instruction=SYSTEM_INSTRUCTION,

@@ -16,6 +16,10 @@ elif [ "$GOOGLE_GENAI_USE_VERTEXAI" != "false" ] && [ -n "$GOOGLE_CLOUD_PROJECT"
     export GOOGLE_GENAI_USE_VERTEXAI=true
 fi
 
+if [ "$IS_VERTEX" = "true" ] && [ -z "${GOOGLE_CLOUD_LOCATION:-}" ]; then
+    export GOOGLE_CLOUD_LOCATION="us"
+fi
+
 # Skip deployment if neither AI key nor Vertex AI configuration is provided
 if [ -z "$GOOGLE_API_KEY" ] && [ -z "$GOOGLE_AI_KEY" ] && [ "$IS_VERTEX" != "true" ]; then
     echo "No AI credentials found (neither API key nor Vertex AI configuration). Skipping AI agent deployment."

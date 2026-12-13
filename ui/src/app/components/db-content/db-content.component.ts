@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import { Component, OnInit, OnDestroy, ChangeDetectorRef, ViewChildren, QueryList, ChangeDetectionStrategy, Optional } from '@angular/core';
+import { Component, OnInit, OnDestroy, ChangeDetectorRef, ViewChild, ViewChildren, QueryList, ChangeDetectionStrategy, Optional } from '@angular/core';
 import { Router } from '@angular/router';
 import { MediaMatcher } from '@angular/cdk/layout';
 import { RestService } from '../../services/rest.service';
@@ -28,6 +28,7 @@ import { environment } from '../../../environments/environment';
 import { hbsTemplates } from '../../../environments/hbs-templates';
 import { MatExpansionPanel } from '@angular/material/expansion';
 import { MatSnackBar } from '@angular/material/snack-bar';
+import { ChatComponent } from '../chat/chat.component';
 
 
 @Component({
@@ -43,6 +44,7 @@ import { MatSnackBar } from '@angular/material/snack-bar';
  */
 export class DbContentComponent implements OnInit, OnDestroy {
   @ViewChildren(MatExpansionPanel) panels: QueryList<MatExpansionPanel>;
+  @ViewChild(ChatComponent) private chatComponent?: ChatComponent;
   public endpointList: EndpointListModel;
   public currentContext: CurrentContextModel;
   public objectDetails: DatabaseObjectModel;
@@ -61,6 +63,7 @@ export class DbContentComponent implements OnInit, OnDestroy {
   public isChatFullScreen$ = this.state.isChatFullScreen$;
   public copiedKey: string = '';
   private copiedTimeout: any;
+  private isLoadingEndpoints = false;
 
   public copyToClipboard(text: string, key: string): void {
     if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -150,7 +153,11 @@ export class DbContentComponent implements OnInit, OnDestroy {
   toggleChatFullScreen(event: Event) {
     event.stopPropagation();
     this.aiPanelExpanded = true;
-    this.state.toggleChatFullScreen();
+    if (this.chatComponent && typeof this.chatComponent.toggleFullScreen === 'function') {
+      this.chatComponent.toggleFullScreen();
+    } else {
+      this.state.toggleChatFullScreen();
+    }
   }
 
 
@@ -192,21 +199,27 @@ export class DbContentComponent implements OnInit, OnDestroy {
     const endpointsNotLoaded = !this.endpointList ||
       (!this.endpointList.databases?.length && !this.endpointList.errorMessage);
 
-    if (endpointsNotLoaded || subjectContext.changeSummary.filterDiff) {
+    if ((endpointsNotLoaded && !this.isLoadingEndpoints) || subjectContext.changeSummary.filterDiff) {
+      this.isLoadingEndpoints = true;
       this.restService.getEndpoints$(context.filter)
         .pipe(takeUntil(this.unsubscribe$))
         .subscribe(endpoints => {
+          this.isLoadingEndpoints = false;
           if (endpoints.databases.length > 0) {
             endpoints.setErrorMessage(null);
-            this.state.saveEndpoints(endpoints);
           } else {
             endpoints.setErrorMessage('No database objects match the current Object Filter');
-            this.state.saveEndpoints(endpoints);
           }
-
+          // Update local endpointList BEFORE emitting on state.endpoints$ so synchronous
+          // subscribers registered earlier (e.g. MainNavComponent.setContext -> setCurrentContext)
+          // do not re-enter processContextChange while endpointsNotLoaded is still true.
+          this.endpointList = endpoints;
+          this.state.saveEndpoints(endpoints);
         }, error => {
+          this.isLoadingEndpoints = false;
           const endpoints = new EndpointListModel();
           endpoints.setErrorMessage('Failed to connect to API server: ' + error.message);
+          this.endpointList = endpoints;
           this.state.saveEndpoints(endpoints);
         });
     }
@@ -498,12 +511,14 @@ export class DbContentComponent implements OnInit, OnDestroy {
           } else {
             endpoints.setErrorMessage('No database objects match the current Object Filter');
           }
+          this.endpointList = endpoints;
           this.state.saveEndpoints(endpoints);
         },
         error: (error) => {
           hadError = true;
           const endpoints = new EndpointListModel();
           endpoints.setErrorMessage('Failed to connect to API server: ' + error.message);
+          this.endpointList = endpoints;
           this.state.saveEndpoints(endpoints);
         }
       });

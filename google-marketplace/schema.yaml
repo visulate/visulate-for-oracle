@@ -60,6 +60,7 @@ x-google-marketplace:
       v3.0.3 Container deployment fixes
       v3.0.4 Readme file generator, Application Workbench AI and heartbeat endpoint
       v3.0.5 Support non-AI deployments and reverse proxy dynamic resolution
+      v3.0.6 Migration platform, parallel task execution, code review agent.
   images:
     '':
       properties:

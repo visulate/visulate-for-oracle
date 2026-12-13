@@ -293,7 +293,7 @@ async def test_surgical_edit_validation_diff_and_verification_runner(tmp_path, m
     finally:
         ui_context_var.reset(ctx_tok)
 
-    # 9. Both coding agents register the new tools and stay on Flash
+    # 9. Both coding agents register the new tools and use the default Gemini 4 Neon model
     from unittest.mock import MagicMock, patch
     from app_developer.agent import create_app_developer_agent
     from migration_agent.agent import create_migration_agent
@@ -303,7 +303,7 @@ async def test_surgical_edit_validation_diff_and_verification_runner(tmp_path, m
         dev_agent = create_app_developer_agent()
         mig_agent = create_migration_agent()
         for ag in (dev_agent, mig_agent):
-            assert ag.model == "gemini-flash-latest"
+            assert ag.model == "gemini-4-neon"
             t_names = [getattr(t, "name", "") for t in ag.tools]
             assert "edit_repo_file" in t_names
             assert "validate_repo_files" in t_names
@@ -357,3 +357,28 @@ async def test_symlink_and_traversal_blocked_in_migration_and_review_writers(tmp
         assert not (outside_dir / "audit.md").exists()
     finally:
         ui_context_var.reset(ctx_tok)
+
+
+def test_get_ai_model_selects_vertex_and_override_models(monkeypatch):
+    from common.config import get_ai_model, DEFAULT_GEMINI_API_MODEL, DEFAULT_VERTEX_AI_MODEL
+
+    for var in ("VISULATE_AI_MODEL", "GEMINI_MODEL", "MODEL", "GOOGLE_GENAI_USE_VERTEXAI", "VERTEX_AI", "GOOGLE_CLOUD_PROJECT", "GOOGLE_API_KEY", "GOOGLE_AI_KEY"):
+        monkeypatch.delenv(var, raising=False)
+
+    # Default AI Studio / API key mode
+    monkeypatch.setenv("GOOGLE_API_KEY", "test-key")
+    assert get_ai_model() == DEFAULT_GEMINI_API_MODEL
+    assert get_ai_model() == "gemini-4-neon"
+
+    # Vertex AI mode also defaults to gemini-4-neon
+    monkeypatch.setenv("GOOGLE_GENAI_USE_VERTEXAI", "true")
+    assert get_ai_model() == DEFAULT_VERTEX_AI_MODEL
+    assert get_ai_model() == "gemini-4-neon"
+
+    # Explicit env var overrides take precedence (VISULATE_AI_MODEL > GEMINI_MODEL > MODEL)
+    monkeypatch.setenv("MODEL", "gemini-2.5-flash")
+    assert get_ai_model() == "gemini-2.5-flash"
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-3.8-flash")
+    assert get_ai_model() == "gemini-3.8-flash"
+    monkeypatch.setenv("VISULATE_AI_MODEL", "gemini-custom-model")
+    assert get_ai_model() == "gemini-custom-model"

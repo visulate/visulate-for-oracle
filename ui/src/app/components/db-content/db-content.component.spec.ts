@@ -389,6 +389,36 @@ describe('DbContentComponent', () => {
     expect(stateService.getChatHistory().length).toBe(2);
     expect(stateService.getChatHistory()[0].text).toBe('Analyze table EMPLOYEES');
   });
+
+  it('should not recurse infinitely when an earlier endpoints$ subscriber synchronously emits currentContext$', () => {
+    const stateService = TestBed.inject(StateService);
+    const restService = TestBed.inject(RestService);
+
+    // Simulate MainNavComponent subscribing to endpoints$ BEFORE DbContentComponent updates endpointList
+    const navSub = stateService.endpoints$.subscribe(ep => {
+      if (ep.databases && ep.databases.length > 0) {
+        stateService.setCurrentContext(new CurrentContextModel('', '', '', '', '', false, []));
+      }
+    });
+
+    try {
+      const cachedEndpoints = {
+        databases: [{ endpoint: 'pdb21', dbType: 'oracle', schemas: [] }],
+        setErrorMessage: () => {}
+      } as any;
+      const endpointsSpy = spyOn(restService, 'getEndpoints$').and.returnValue(of(cachedEndpoints));
+
+      const freshFixture = TestBed.createComponent(DbContentComponent);
+      const freshComponent = freshFixture.componentInstance;
+      freshComponent.ngOnInit();
+
+      expect(endpointsSpy).toHaveBeenCalledTimes(1);
+      expect(freshComponent.endpointList).toBe(cachedEndpoints);
+      freshFixture.destroy();
+    } finally {
+      navSub.unsubscribe();
+    }
+  });
 });
 
 

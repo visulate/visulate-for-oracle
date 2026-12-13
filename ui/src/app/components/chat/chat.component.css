@@ -48,11 +48,18 @@
   z-index: 1200;
   border-radius: 50% !important;
   /* Circle shape */
-  width: 40px;
-  height: 40px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
+  width: 40px !important;
+  height: 40px !important;
+  padding: 0 !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  --mdc-icon-button-state-layer-size: 40px;
+  --mat-icon-button-state-layer-size: 40px;
+}
+
+.exit-fullscreen-button mat-icon {
+  margin: 0 !important;
 }
 
 .exit-fullscreen-button:hover {

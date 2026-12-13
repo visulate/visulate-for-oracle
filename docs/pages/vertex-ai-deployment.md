@@ -63,7 +63,8 @@ Visulate automatically activates Vertex AI mode when the following environment v
 | :--- | :--- | :--- |
 | `GOOGLE_GENAI_USE_VERTEXAI` | Tells the Google GenAI SDK and ADK to target Vertex AI instead of Google AI Studio. | `true` |
 | `GOOGLE_CLOUD_PROJECT` | The Google Cloud Project ID where Vertex AI is enabled. | `my-assured-project-id` |
-| `GOOGLE_CLOUD_LOCATION` | The region where model inference runs. Must match the Assured Workload boundary. | `us-central1` or `us-east4` |
+| `GOOGLE_CLOUD_LOCATION` | The Vertex AI location where model inference runs. Defaults to the US multi-region `us` (`aiplatform.us.rep.googleapis.com`), which keeps inference within the US data boundary and supports `gemini-4-neon` (individual US regional endpoints like `us-east4` are not supported). | `us` |
+| `VISULATE_AI_MODEL` | *(Optional)* Overrides the default Vertex AI model (`gemini-4-neon`). | `gemini-4-neon` |
 | `GOOGLE_APPLICATION_CREDENTIALS` | *(Optional)* Path to a service account JSON file if running outside GCP. On GCE, leave unset so ADC automatically discovers the VM service account via the metadata server. | *(Unset)* |
 
 When `GOOGLE_GENAI_USE_VERTEXAI=true` is set:

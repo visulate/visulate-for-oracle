@@ -6,7 +6,7 @@ from google.adk.tools.function_tool import FunctionTool
 
 from common.tools import get_mcp_toolsets, create_save_memory_tool
 from common.context import session_id_var, progress_callback_var, ui_context_var
-from common.config import resolve_repo_for_db, get_default_memory_repo_name
+from common.config import get_ai_model, resolve_repo_for_db, get_default_memory_repo_name
 from common.readme_builder import update_visulate_readme
 
 logger = logging.getLogger(__name__)
@@ -127,7 +127,7 @@ def create_invalid_objects_agent() -> LlmAgent:
     save_memory_tool = create_save_memory_tool()
 
     return LlmAgent(
-        model="gemini-flash-latest",
+        model=get_ai_model(),
         name="invalid_objects_agent",
         description="Specialized agent for deep-dive diagnostics of invalid Oracle database objects",
         instruction=SYSTEM_INSTRUCTION,

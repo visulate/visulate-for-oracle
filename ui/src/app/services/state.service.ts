@@ -49,6 +49,20 @@ export interface BackgroundJobItem {
   fileChanges?: AiFileChange[];
 }
 
+export interface ForegroundChatProgress {
+  isLoading: boolean;
+  currentStatus: string | null;
+  elapsedTime: number;
+  formattedTime: string;
+  activeJobId: string | null;
+  isDetachingToBackground: boolean;
+}
+
+export interface ActiveChatStreamController {
+  cancel: () => void;
+  moveToBackground: (isAuto?: boolean) => void;
+}
+
 @Injectable({
   providedIn: 'root'
 })
@@ -522,6 +536,60 @@ export class StateService {
   private backgroundJobsSubject = new BehaviorSubject<BackgroundJobItem[]>([]);
   backgroundJobs$ = this.backgroundJobsSubject.asObservable();
 
+  private static readonly DEFAULT_FOREGROUND_PROGRESS: ForegroundChatProgress = {
+    isLoading: false,
+    currentStatus: null,
+    elapsedTime: 0,
+    formattedTime: '00:00',
+    activeJobId: null,
+    isDetachingToBackground: false
+  };
+
+  private foregroundChatProgressSubject = new BehaviorSubject<ForegroundChatProgress>({
+    ...StateService.DEFAULT_FOREGROUND_PROGRESS
+  });
+  foregroundChatProgress$ = this.foregroundChatProgressSubject.asObservable();
+  private activeChatController: ActiveChatStreamController | null = null;
+
+  getForegroundChatProgress(): ForegroundChatProgress {
+    return this.foregroundChatProgressSubject.getValue();
+  }
+
+  setForegroundChatProgress(patch: Partial<ForegroundChatProgress>): void {
+    const prev = this.foregroundChatProgressSubject.getValue();
+    this.foregroundChatProgressSubject.next({ ...prev, ...patch });
+  }
+
+  resetForegroundChatProgress(): void {
+    this.foregroundChatProgressSubject.next({ ...StateService.DEFAULT_FOREGROUND_PROGRESS });
+  }
+
+  registerActiveChatController(controller: ActiveChatStreamController): void {
+    this.activeChatController = controller;
+  }
+
+  clearActiveChatController(controller: ActiveChatStreamController): void {
+    if (this.activeChatController === controller) {
+      this.activeChatController = null;
+    }
+  }
+
+  cancelActiveChatStream(): boolean {
+    if (this.activeChatController) {
+      this.activeChatController.cancel();
+      return true;
+    }
+    return false;
+  }
+
+  moveActiveChatToBackground(isAuto: boolean = false): boolean {
+    if (this.activeChatController) {
+      this.activeChatController.moveToBackground(isAuto);
+      return true;
+    }
+    return false;
+  }
+
   getBackgroundJobs(): BackgroundJobItem[] {
     return this.backgroundJobsSubject.getValue();
   }
@@ -642,6 +710,10 @@ export class StateService {
 
   toggleChatFullScreen() {
     this.isChatFullScreen.next(!this.isChatFullScreen.getValue());
+  }
+
+  getIsChatFullScreen(): boolean {
+    return this.isChatFullScreen.getValue();
   }
 
   setAccordionsState(expanded: boolean) {

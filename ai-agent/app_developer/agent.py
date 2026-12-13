@@ -10,7 +10,7 @@ from common.tools import (
     create_read_memory_tool,
     create_copy_artifact_to_repo_tool,
 )
-from common.config import resolve_repo_path
+from common.config import get_ai_model, resolve_repo_path
 from common.context import progress_callback_var, ui_context_var
 from common.file_changes import write_text_tracked
 from common.repo_tools import (
@@ -165,7 +165,7 @@ def create_app_developer_agent() -> LlmAgent:
     api_server_tools, _ = get_mcp_toolsets()
 
     return LlmAgent(
-        model="gemini-flash-latest",
+        model=get_ai_model(),
         name="app_developer_agent",
         description="Specialized agent for database-centric application development, repository inspection/search/refactoring, and safe file cleanup",
         instruction=SYSTEM_INSTRUCTION,

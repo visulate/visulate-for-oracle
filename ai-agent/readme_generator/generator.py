@@ -524,7 +524,8 @@ Your task is to create, validate, or update the `README.md` file for the directo
 """
 
     try:
-        model_name = os.getenv("MODEL", "gemini-flash-latest")
+        from common.config import get_ai_model
+        model_name = get_ai_model()
         response = await asyncio.to_thread(
             genai_client.models.generate_content,
             model=model_name,

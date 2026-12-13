@@ -984,45 +984,52 @@ async function getDiff(identifier, filePath = '', userContext = null) {
   return fallback.stdout || '';
 }
 
+const LIST_SKIP_DIRS = new Set([
+  '.git', 'node_modules', '.venv', 'venv', '__pycache__',
+  '.pytest_cache', '.angular', 'dist', 'build', '.DS_Store'
+]);
+
 async function listProjectFiles(identifier, subDir = '', userContext = null) {
   if (!identifier) return [];
   const repoDir = getProjectRepoDir(identifier, userContext);
   if (!repoDir || !fs.existsSync(repoDir)) return [];
 
   const targetDir = resolveSafePath(repoDir, subDir, true);
+  const results = [];
 
-  function scan(dir, baseRel = '') {
-    let results = [];
+  async function scan(dir, baseRel = '') {
+    let entries;
     try {
-      const entries = fs.readdirSync(dir, { withFileTypes: true });
-      for (const entry of entries) {
-        if (['.git', 'node_modules', '.venv', 'venv', '__pycache__', '.pytest_cache', '.angular', 'dist', 'build', '.DS_Store'].includes(entry.name)) {
-          continue;
-        }
-        const full = path.join(dir, entry.name);
-        const rel = baseRel ? `${baseRel}/${entry.name}` : entry.name;
-        try {
-          const stat = fs.lstatSync(full);
-          // Never recurse through symlinks to prevent directory escape
-          if (stat.isSymbolicLink()) {
-            continue;
-          }
-          if (stat.isDirectory()) {
-            results = results.concat(scan(full, rel));
-          } else if (stat.isFile()) {
-            results.push(rel);
-          }
-        } catch (e) {
-          // Ignore unstatable
-        }
-      }
+      entries = await fs.promises.readdir(dir, { withFileTypes: true });
     } catch (e) {
       logger.log('warn', `Could not scan directory ${dir}: ${e.message}`);
+      return;
     }
-    return results;
+
+    const subDirs = [];
+    for (const entry of entries) {
+      if (LIST_SKIP_DIRS.has(entry.name)) {
+        continue;
+      }
+      // Never recurse through symlinks to prevent directory escape
+      if (entry.isSymbolicLink()) {
+        continue;
+      }
+      const rel = baseRel ? `${baseRel}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        subDirs.push({ full: path.join(dir, entry.name), rel });
+      } else if (entry.isFile()) {
+        results.push(rel);
+      }
+    }
+
+    for (const sub of subDirs) {
+      await scan(sub.full, sub.rel);
+    }
   }
 
-  return scan(targetDir, subDir);
+  await scan(targetDir, subDir);
+  return results;
 }
 
 /**

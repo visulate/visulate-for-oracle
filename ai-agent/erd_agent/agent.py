@@ -7,7 +7,7 @@ from google.adk.tools.function_tool import FunctionTool
 
 from common.tools import get_mcp_toolsets
 from common.context import session_id_var, progress_callback_var, auth_token_var, ui_context_var
-from common.config import resolve_repo_for_db, get_default_memory_repo_name
+from common.config import get_ai_model, resolve_repo_for_db, get_default_memory_repo_name
 from common.readme_builder import update_visulate_readme
 from erd_agent.diagram_generator import DiagramGenerator
 
@@ -230,7 +230,7 @@ def create_erd_agent() -> LlmAgent:
     generate_tool = FunctionTool(generate_erd_file)
 
     return LlmAgent(
-        model="gemini-flash-latest",
+        model=get_ai_model(),
         name="erd_agent",
         description="Specialized agent for generating Draw.io ERDs from database schemas",
         instruction=SYSTEM_INSTRUCTION,

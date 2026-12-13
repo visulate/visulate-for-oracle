@@ -5,6 +5,7 @@ import asyncio
 import httpx
 from typing import List, Dict, Any, Optional
 from google import genai
+from common.config import get_ai_model
 from common.context import progress_callback_var, session_id_var
 
 logger = logging.getLogger(__name__)
@@ -128,7 +129,7 @@ class TestDataGenerator:
                 raise ValueError("GenAI client not initialized. Ensure GOOGLE_GENAI_USE_VERTEXAI=true or GOOGLE_API_KEY is configured.")
             def do_generate():
                 return self.genai_client.models.generate_content(
-                    model="gemini-flash-latest",
+                    model=get_ai_model(),
                     config=genai.types.GenerateContentConfig(
                         response_mime_type="application/json"
                     ),

@@ -25,7 +25,7 @@ from google.genai import types
 from google.adk.tools.mcp_tool import McpToolset, StreamableHTTPConnectionParams
 
 # Import from common module
-from common.config import get_mcp_urls
+from common.config import get_ai_model, get_mcp_urls
 from common.credentials import CredentialManager
 from common.utils import parse_token_from_response, create_token_request, mask_sensitive_data
 from common.context import progress_callback_var, session_id_var, browser_session_id_var, auth_token_var, cancelled_var, timeout_signal_var, cancelled_sessions
@@ -331,7 +331,7 @@ class CommentGenerator:
             import asyncio
             def do_generate():
                 return self.genai_client.models.generate_content(
-                    model="gemini-flash-latest",
+                    model=get_ai_model(),
                     contents=prompt
                 )
 
