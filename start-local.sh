@@ -5,7 +5,10 @@
 # Load environment variables from .env file if it exists
 if [ -f .env ]; then
     echo "Loading environment variables from .env"
-    export $(grep -v '^#' .env | xargs)
+    set -a
+    # shellcheck disable=SC1091
+    source .env
+    set +a
 fi
 
 if [ "$GOOGLE_GENAI_USE_VERTEXAI" = "true" ] || [ "$GOOGLE_GENAI_USE_VERTEXAI" = "1" ] || [ "$VERTEX_AI" = "true" ]; then
@@ -53,6 +56,8 @@ if [ -n "$LOCAL_WHITELIST" ]; then
     export CORS_ORIGIN_WHITELIST="${CORS_ORIGIN_WHITELIST},${LOCAL_WHITELIST}"
 fi
 export VISULATE_DOWNLOADS=$(pwd)/downloads
+export ENDPOINTS_FILE="${ENDPOINTS_FILE:-$(pwd)/api-server/config/endpoints.json}"
+export DB_CONFIG_FILE="${DB_CONFIG_FILE:-$ENDPOINTS_FILE}"
 export GIT_REPOS_DIR="${GIT_REPOS_DIR:-$HOME/git}"
 export GIT_MODE="${GIT_MODE:-local}"
 export ENABLE_GIT_INTEGRATION="${ENABLE_GIT_INTEGRATION:-true}"
@@ -177,7 +182,10 @@ echo "Starting Query Engine..."
         echo "Activating virtual environment for Query Engine..."
         source venv/bin/activate
     fi
-    exec gunicorn --worker-tmp-dir /dev/shm --workers=2 --threads=4 --worker-class=gthread --bind 0.0.0.0:5000 "sql2csv:create_app()"
+    if [ -z "$MCP_CREDENTIAL_KEY" ]; then
+        export MCP_CREDENTIAL_KEY=$(python3 -c "import secrets; print(secrets.token_urlsafe(32))")
+    fi
+    exec gunicorn --preload --worker-tmp-dir /dev/shm --workers=2 --threads=4 --worker-class=gthread --bind 0.0.0.0:5000 "sql2csv:create_app()"
 ) &
 QUERY_PID=$!
 

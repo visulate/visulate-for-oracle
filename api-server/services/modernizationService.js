@@ -18,7 +18,7 @@ const fs = require('fs');
 const path = require('path');
 const oracledb = require('oracledb');
 const gitService = require('./gitService');
-const dbConfig = require('../config/database');
+const { dbConfig } = require('./config-sanitizer');
 const dbService = require('./database');
 const logger = require('./logger');
 

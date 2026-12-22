@@ -8,6 +8,7 @@ import time
 import base64
 import threading
 import hashlib
+import hmac
 import os
 import glob
 import json
@@ -25,20 +26,30 @@ logger = logging.getLogger(__name__)
 class CredentialData:
     """Secure storage for database credentials."""
     username: str
-    password: str  # This will be stored ENCRYPTED in high-security environments
+    password: str  # Encrypted with Fernet
     database: str
     session_id: str  # Bound to a specific browser session
     created_at: float
     expires_at: float
+    token_hash: str = ""  # Full SHA-256 hex digest of the bearer token
 
 
 # Process-level global storage that survives module reloads
 _PROCESS_CREDENTIAL_STORAGE = {}
 _PROCESS_STORAGE_LOCK = threading.RLock()
 
-# Ephemeral encryption key generated on startup (process RAM only)
-_ENCRYPTION_KEY = Fernet.generate_key()
+# Ephemeral encryption key (shared across workers via Gunicorn --preload or MCP_CREDENTIAL_KEY env var)
+_env_key = (os.getenv("MCP_CREDENTIAL_KEY") or "").strip()
+if _env_key:
+    _ENCRYPTION_KEY = _env_key.encode("utf-8")
+else:
+    _ENCRYPTION_KEY = Fernet.generate_key()
 _FERNET = Fernet(_ENCRYPTION_KEY)
+
+
+def _hash_token(token: str) -> str:
+    """Return full 256-bit SHA-256 hex digest of a bearer token."""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
 class SecureCredentialManager:
@@ -92,7 +103,8 @@ class SecureCredentialManager:
                 database=database,
                 session_id=session_id,
                 created_at=current_time,
-                expires_at=expires_at
+                expires_at=expires_at,
+                token_hash=_hash_token(token)
             )
 
             self._credentials[token] = credential_data
@@ -113,6 +125,9 @@ class SecureCredentialManager:
         Returns:
             Tuple of (username, password, database) or None if token invalid/expired/mismatched
         """
+        if not token or not session_id:
+            return None
+
         with self._lock:
             credential_data = self._credentials.get(token)
 
@@ -124,9 +139,11 @@ class SecureCredentialManager:
                 del self._credentials[token]
                 return None
 
-            # Verify session binding
-            if session_id and credential_data.session_id != session_id:
-                logger.warning(f"Session mismatch for token. Token bound to {credential_data.session_id[:8]}, caller is {session_id[:8]}")
+            # Verify full token hash and mandatory session binding in constant time
+            if credential_data.token_hash and not hmac.compare_digest(credential_data.token_hash, _hash_token(token)):
+                return None
+            if not hmac.compare_digest(credential_data.session_id, session_id):
+                logger.warning("Session mismatch for credential token.")
                 return None
 
             # Decrypt password for return
@@ -198,26 +215,13 @@ class SecureCredentialManager:
             return len(self._credentials)
 
     def get_instance_info(self) -> dict:
-        """Get debugging information about this credential manager instance."""
+        """Get non-sensitive status information about this credential manager instance."""
         with self._lock:
             self._cleanup_expired_tokens()
             return {
-                "instance_id": id(self),
                 "active_tokens": len(self._credentials),
                 "default_expiry_minutes": self.default_expiry_minutes,
                 "storage_type": "process_memory_only",
-                "storage_security": "no_disk_writes_secure",
-                "process_storage_id": id(_PROCESS_CREDENTIAL_STORAGE),
-                "token_list": [
-                    {
-                        "token_prefix": token[:12] + "...",
-                        "username": cred.username,
-                        "database": cred.database,
-                        "session_id_prefix": cred.session_id[:8] + "...",
-                        "expires_in_minutes": (cred.expires_at - time.time()) / 60
-                    }
-                    for token, cred in self._credentials.items()
-                ]
             }
 
     def create_credential_token_from_encoded(self, encoded_credentials: str,
@@ -281,38 +285,38 @@ class SharedCredentialManager:
             self.storage_dir = None
     
     def _get_token_file_path(self, token: str) -> str:
-        """Get the file path for a token."""
+        """Get the file path for a token using the full 256-bit SHA-256 hex digest."""
         if not self.storage_dir:
             raise RuntimeError("Shared storage not available")
-        # Use token hash as filename to avoid filesystem issues
-        token_hash = hashlib.sha256(token.encode()).hexdigest()[:16]
+        token_hash = _hash_token(token)
         return os.path.join(self.storage_dir, f"token_{token_hash}.json")
     
     def _write_token_file(self, file_path: str, credential_data: CredentialData):
-        """Write credential data to file with exclusive locking."""
-        temp_file = file_path + ".tmp"
+        """Write credential data to file atomically with 0o600 permissions from creation."""
+        temp_file = f"{file_path}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+        fd = None
         try:
-            with open(temp_file, 'w') as f:
-                # Get exclusive lock
+            fd = os.open(temp_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, 'w') as f:
+                fd = None
                 fcntl.flock(f.fileno(), fcntl.LOCK_EX)
-                
-                # Convert to dict for JSON serialization
                 data = asdict(credential_data)
                 json.dump(data, f)
                 f.flush()
                 os.fsync(f.fileno())
             
-            # Set restrictive permissions (600 - owner read/write only)
-            os.chmod(temp_file, 0o600)
-            
             # Atomically move to final location
             os.rename(temp_file, file_path)
             
         except Exception as e:
-            # Clean up temp file on error
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except Exception:
+                    pass
             try:
                 os.unlink(temp_file)
-            except:
+            except Exception:
                 pass
             raise e
     
@@ -362,7 +366,8 @@ class SharedCredentialManager:
             database=database,
             session_id=session_id,
             created_at=current_time,
-            expires_at=expires_at
+            expires_at=expires_at,
+            token_hash=_hash_token(token)
         )
         
         file_path = self._get_token_file_path(token)
@@ -384,7 +389,7 @@ class SharedCredentialManager:
         Returns:
             Tuple of (username, password, database) or None if token invalid/expired/mismatched
         """
-        if not self.storage_dir:
+        if not self.storage_dir or not token or not session_id:
             return None
         
         file_path = self._get_token_file_path(token)
@@ -397,10 +402,15 @@ class SharedCredentialManager:
         if time.time() > credential_data.expires_at:
             self._delete_token_file(file_path)
             return None
+
+        # Verify full token hash in constant time (never trust filename lookup alone)
+        expected_hash = _hash_token(token)
+        if not credential_data.token_hash or not hmac.compare_digest(credential_data.token_hash, expected_hash):
+            return None
         
-        # Verify session binding
-        if session_id and credential_data.session_id != session_id:
-            logger.warning(f"Session mismatch for shared token. Token bound to {credential_data.session_id[:8]}, caller is {session_id[:8]}")
+        # Verify mandatory session binding in constant time
+        if not hmac.compare_digest(credential_data.session_id, session_id):
+            logger.warning("Session mismatch for shared credential token.")
             return None
 
         # Decrypt password
@@ -510,53 +520,19 @@ class SharedCredentialManager:
             return 0
     
     def get_instance_info(self) -> dict:
-        """Get debugging information about this shared credential manager instance."""
+        """Get non-sensitive status information about this shared credential manager instance."""
         try:
             self._cleanup_expired_tokens()
             active_count = self.get_active_token_count()
-            
-            # Get token list for debugging
-            token_list = []
-            if self.storage_dir:
-                current_time = time.time()
-                pattern = os.path.join(self.storage_dir, "token_*.json")
-                
-                for file_path in glob.glob(pattern):
-                    try:
-                        credential_data = self._read_token_file(file_path)
-                        if credential_data and current_time <= credential_data.expires_at:
-                            # Extract token hash from filename for display
-                            filename = os.path.basename(file_path)
-                            token_hash = filename.replace('token_', '').replace('.json', '')
-                            
-                            token_list.append({
-                                "token_prefix": token_hash[:12] + "...",
-                                "username": credential_data.username,
-                                "database": credential_data.database,
-                                "session_id_prefix": credential_data.session_id[:8] + "...",
-                                "expires_in_minutes": (credential_data.expires_at - current_time) / 60
-                            })
-                    except Exception:
-                        pass
-            
             return {
-                "instance_id": id(self),
                 "active_tokens": active_count,
                 "default_expiry_minutes": self.default_expiry_minutes,
                 "storage_type": "shared_filesystem_dev_shm",
-                "storage_security": "ram_based_no_disk_persistence",
-                "storage_dir": self.storage_dir,
-                "token_list": token_list
             }
-            
-        except Exception as e:
+        except Exception:
             return {
-                "instance_id": id(self),
                 "active_tokens": 0,
-                "error": str(e),
                 "storage_type": "shared_filesystem_dev_shm",
-                "storage_security": "ram_based_no_disk_persistence",
-                "storage_dir": self.storage_dir
             }
 
 

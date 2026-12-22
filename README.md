@@ -47,9 +47,10 @@ The easiest way to start the entire stack for development is to use the `start-l
    Follow the [node-oracledb installation guide](https://oracle.github.io/node-oracledb/INSTALL.html#quickstart) to set up Oracle connectivity.
 
 3. **Configure the system**:
-   - Create a `.env` file in the root directory (see `.env.example` if available, or use `start-local.sh` prompts).
-   - Register your databases in `api-server/config/database.js`.
-   - Ensure you have a `GOOGLE_AI_KEY` if you want to use AI features.
+   - Create an untracked `.env` file in the root directory (or use `start-local.sh` prompts).
+   - Register your databases in the unified pure JSON file `api-server/config/endpoints.json` (shared by both API Server and Query Engine; see [api-server/config/endpoints.example.json](api-server/config/endpoints.example.json)). Set `"sqlEnabled": true` only on environments where ad-hoc SQL queries should be permitted (defaults to `false`).
+   - **Never commit plaintext database passwords.** Provide credentials at runtime using `passwordFile` (mounted secret file, e.g. GCP Secret Manager CSI / Kubernetes Secret / Docker Secret) or `passwordEnv` (environment variable). For local development, set `VISULATE_DB_PASSWORD` (or per-endpoint `VISULATE_DB_PASSWORD_<ID>`, e.g. `VISULATE_DB_PASSWORD_PDB21`) in your local `.env`.
+   - Ensure you have a `GOOGLE_AI_KEY` (or Vertex AI configuration) if you want to use AI features.
 
 4. **Start the services**:
    ```bash
@@ -68,8 +69,11 @@ The easiest way to start the entire stack for development is to use the `start-l
 
 For a production-like environment using Docker, you can use the provided `docker-compose.yaml` file.
 
-1. **Set environment variables**:
-   Ensure `GOOGLE_AI_KEY` and `CORS_ORIGIN_WHITELIST` are set in your environment or a `.env` file.
+1. **Configure endpoints and runtime secrets**:
+   - Define your endpoints in the single unified `api-server/config/endpoints.json` file (mounted into both `visapi` and `vissql`; see [api-server/config/endpoints.example.json](api-server/config/endpoints.example.json)) using `sqlEnabled: true/false` to control SQL Query Editor access per database, and `passwordFile` or `passwordEnv` for runtime credentials.
+   - Inline plaintext passwords are disabled by default in Docker Compose (`ALLOW_PLAINTEXT_DB_PASSWORDS=false`) and whenever `NODE_ENV=production`.
+   - One-way **TLS/TCPS** is supported for both Oracle (`tls: true` or `tcps://host:2484/service` — no Oracle Wallet or mTLS required) and PostgreSQL (`tls: { enabled: true, sslMode: "verify-full", caCertFile: "..." }`).
+   - Set `GOOGLE_AI_KEY`, `CORS_ORIGIN_WHITELIST`, and your database password environment variables (e.g. `VISULATE_DB_PASSWORD` or `VISULATE_DB_PASSWORD_FILE`) in your untracked `.env` file.
 
 2. **Build and start**:
    ```bash
@@ -89,7 +93,7 @@ The project includes test suites for each major component:
 For a comprehensive test run, you can use the `run-all-tests.sh` script in the root directory.
 
 > [!IMPORTANT]
-> **Database Dependencies**: Some tests in the API Server and Query Engine suites require active database connections and a specific sample schema (`RNTMGR2`). These tests may fail if the databases defined in `api-server/config/database.js` or `query-engine/tests/conftest.json` are unreachable.
+> **Database Dependencies**: Some tests in the API Server and Query Engine suites require active database connections and a specific sample schema (`RNTMGR2`). These tests may fail if the databases defined in `api-server/config/endpoints.json` or `query-engine/tests/conftest.json` are unreachable.
 >
 > **Workaround**:
 > - **Configure Connections**: Update the configuration files mentioned above with your own database details.

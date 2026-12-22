@@ -10,35 +10,65 @@ Access to this feature is controlled by a configuration file. This allows a DBA 
 
 ## endpoints.json file
 
-The configuration file is called `endpoints.json`. It contains an object of key value pairs with keys that correspond to database endpoints and values that represent their connect strings. Example:
-
-```
-{"oracle18XE":"db205.visulate.net:98521/XEPDB1",
- "oracle11XE":"db205.visulate.net:44561/XE",
- "vis115":"db135.visulate.net:88521/vis115"}
-```
-
-### Wallet-Based Connections
-
-The SQL Query Engine can connect to Oracle Autonomous Database instances that require a wallet. To enable this, the endpoint configuration in `endpoints.json` must be an object containing the `dsn`, `wallet_location`, and optionally `wallet_password`.
-
-Here is an example of an `endpoints.json` file with both a traditional connect string and a wallet-based connection:
+Both the **API Server** and the **SQL Query Engine** share a single pure JSON `endpoints.json` file. Per-environment SQL access is controlled by the `"sqlEnabled"` boolean flag on each entry (fail-closed: defaults to `false` if omitted). The SQL Query Engine ignores all API-server credential (`user`, `passwordFile`, `passwordEnv`) and connection-pool fields, and only exposes endpoints where `"sqlEnabled": true`.
 
 ```json
 {
-    "oracle18XE": "db205.visulate.net:98521/APDB1",
-    "my_adb": {
-        "dsn": "my_adb_tns_alias",
-        "wallet_location": "/usr/src/app/wallet"
+  "endpoints": [
+    {
+      "namespace": "oracle_dev",
+      "description": "Development Oracle Database (One-Way TLS/TCPS)",
+      "sqlEnabled": true,
+      "connect": {
+        "poolAlias": "oracle_dev",
+        "dbType": "oracle",
+        "user": "visulate",
+        "passwordFile": "/run/secrets/visulate_oracle_dev_password",
+        "connectString": "db.internal:2484/ORCLPDB1",
+        "tls": {
+          "enabled": true,
+          "matchServerDn": true,
+          "serverCertDn": "CN=db.internal,O=Example"
+        }
+      }
+    },
+    {
+      "namespace": "postgres_prod",
+      "description": "Production PostgreSQL (Catalog Only — SQL Disabled)",
+      "sqlEnabled": false,
+      "connect": {
+        "poolAlias": "postgres_prod",
+        "dbType": "postgres",
+        "user": "visulate",
+        "passwordFile": "/run/secrets/visulate_postgres_prod_password",
+        "connectString": "pg.internal:5432/appdb",
+        "tls": {
+          "enabled": true,
+          "sslMode": "verify-full",
+          "caCertFile": "/etc/ssl/certs/db-ca.pem"
+        }
+      }
     }
+  ]
 }
 ```
 
-- `dsn`: The TNS alias for the database from your `tnsnames.ora` file.
-- `wallet_location`: The directory path inside the container where the wallet files are located.
-- `wallet_password`: (Optional) The password for the wallet, if required.
+### One-Way TLS / TCPS Connections (Oracle and PostgreSQL)
 
-When using a wallet, the UI validation logic will check the `dsn` value against the value returned by the API server.
+- `connectString`: Easy Connect string (`host:port/service`, `tcps://host:2484/service`) or TNS descriptor.
+- `dbType`: `"oracle"` (default) or `"postgres"`.
+- `sqlEnabled`: Set to `true` to enable the SQL Query Editor and MCP SQL tools for this database; omit or set to `false` to disable SQL access.
+- `tls` (Oracle): `true` (converts Easy Connect to `tcps://` with default port `2484`) or `{ "enabled": true, "port": 2484, "matchServerDn": true, "serverCertDn": "..." }`.
+- `tls` (PostgreSQL): `true` (`sslmode=require`) or `{ "enabled": true, "sslMode": "verify-full", "caCertFile": "/path/to/ca.pem" }`. Global fallbacks `DB_SSL_MODE`, `PGSSLMODE`, and `PGSSLROOTCERT` are also supported.
+
+*(Backward compatibility: the legacy flat key-value `endpoints.json` format such as `{"oracle18XE": "host:1521/XEPDB1"}` continues to be accepted by the SQL Query Engine if you have not yet migrated to the unified format.)*
+
+### Read-Only Enforcement and Query Limits
+
+Both `/sql` and MCP `execute_sql` enforce strict read-only execution:
+- Only a single `SELECT` (or read-only `WITH ... SELECT`) statement is permitted; multi-statement SQL, DDL/DML/PLSQL blocks, data-modifying CTEs, `FOR UPDATE`/`FOR SHARE`, and `SELECT ... INTO` are rejected.
+- Oracle runs `SET TRANSACTION READ ONLY` with `call_timeout`; PostgreSQL enforces `connection.set_session(readonly=True, autocommit=False)`, `default_transaction_read_only=on`, and `statement_timeout`.
+- Tune query execution limits with `QUERY_TIMEOUT_MS` (default `60000` ms) and `MCP_MAX_ROWS` (default `10000` rows).
 
 ## /endpoints API
 
@@ -133,4 +163,4 @@ db135.visulate.net:88521/vis115
 
 ## Timeout Duration
 
-By default requests to the SQL Query Engine timeout after 30 seconds. This can be extended by modifying the timeout duration for the load balancer backend.
+By default, SQL Query Engine database calls time out after 60 seconds (`QUERY_TIMEOUT_MS=60000`) and load balancer backends after 30–300 seconds. Both can be adjusted via environment variables and your load balancer backend configuration.

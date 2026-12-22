@@ -3,9 +3,43 @@
 
 # Register an Oracle Autonomous Database Instance
 
-Connections to Oracle Autonomous Data Warehouse and Transaction Processing instances require a client credentials wallet and tnsnames.ora file. Use a kubernetes secret to add these to the Visulate deployment.
+Oracle Autonomous Data Warehouse (ADW) and Transaction Processing (ATP) instances support **one-way TLS (walletless TCPS)** connections as well as legacy mTLS wallets. One-way TLS is recommended because it requires no Oracle Client Wallet management.
 
-## Download a Client Credentials Wallet
+## Recommended: One-Way TLS (Walletless TCPS)
+
+1. In the OCI Console for your Autonomous Database, enable one-way TLS (configure an Access Control List or Private Endpoint) and copy the walletless TCPS connect string.
+2. Add the endpoint to your pure JSON `database.json` (or `database.js`) using `passwordFile` (e.g., mounted from GCP Secret Manager via CSI or a Kubernetes Secret) or `passwordEnv` — never store plaintext passwords in the config file:
+
+```json
+{
+  "endpoints": [
+    {
+      "namespace": "vis21",
+      "description": "Autonomous TP instance (One-Way TLS)",
+      "connect": {
+        "poolAlias": "vis21",
+        "dbType": "oracle",
+        "user": "visulate",
+        "passwordFile": "/run/secrets/visulate-db/vis21_password",
+        "connectString": "(description=(retry_count=20)(retry_delay=3)(address=(protocol=tcps)(port=1521)(host=example.adb.us-ashburn-1.oraclecloud.com))(connect_data=(service_name=example_vis21_high.adb.oraclecloud.com))(security=(ssl_server_dn_match=yes)))",
+        "poolMin": 4,
+        "poolMax": 4,
+        "poolIncrement": 0
+      }
+    }
+  ]
+}
+```
+
+3. No `tns-admin-secret` or client wallet volume mount is needed. See [Database Setup and Registration](/pages/database-registration.html) for runtime credential and Query Engine `endpoints.json` details.
+
+---
+
+## Legacy Option: Client Credentials Wallet (mTLS)
+
+If your Autonomous Database enforces mTLS, download a client credentials wallet and mount it via Kubernetes Secret:
+
+### Download a Client Credentials Wallet
 
 Login to your Oracle Cloud tenancy and navigate to the Autonomous Database details page to download a wallet. Download an instance wallet to create a connection for a single database or a regional wallet if you need connections for more than one instance.
 
@@ -42,17 +76,20 @@ kubectl create secret generic tns-admin-secret --from-file /*path-to-directory*/
 Edit your [database registration file](pages/database-registration.html#create-a-database-registration-file) using
 one of the predefined database service names in the tnsnames.ora file. Example:
 
-```
-{ namespace: 'vis21',
-    description: 'Autonomous TP instance',
-    connect: { poolAlias: 'vis21',
-            user: 'visulate',
-            password: 'SUIFO^lskjfldkj',
-            connectString: 'db202010061019_high',
-            poolMin: 4,
-            poolMax: 4,
-            poolIncrement: 0
-            }
+```json
+{
+  "namespace": "vis21",
+  "description": "Autonomous TP instance",
+  "connect": {
+    "poolAlias": "vis21",
+    "dbType": "oracle",
+    "user": "visulate",
+    "passwordFile": "/run/secrets/visulate-db/vis21_password",
+    "connectString": "db202010061019_high",
+    "poolMin": 4,
+    "poolMax": 4,
+    "poolIncrement": 0
+  }
 }
 ```
 

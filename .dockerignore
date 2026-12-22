@@ -1,10 +1,13 @@
 venv/
+**/venv/
+.venv/
+**/.venv/
 
 *.pyc
 __pycache__/
+**/__pycache__/
 
 instance/
-
 .pytest_cache/
 .coverage
 htmlcov/
@@ -14,10 +17,21 @@ build/
 *.egg-info/
 node_modules/
 **/node_modules/
-.venv/
-**/.venv/
-venv/
-**/venv/
 downloads/
 **/downloads/
 .git/
+
+# Secrets, local dev configs, logs, and runtime databases
+.env
+**/.env
+.env.*
+**/.env.*
+!**/.env.example
+dev-files/
+wallet/
+logs/
+**/logs/
+*.log
+**/*.log
+*sessions.db*
+api-server/config/database.json

@@ -25,6 +25,11 @@ services:
       - VISULATE_AI_MODEL=${VISULATE_AI_MODEL:-}
       - GEMINI_MODEL=${GEMINI_MODEL:-}
       - CORS_ORIGIN_WHITELIST=${CORS_ORIGIN_WHITELIST}
+      - DB_CONFIG_FILE=${DB_CONFIG_FILE:-}
+      - ENDPOINTS_FILE=${ENDPOINTS_FILE:-}
+      - VISULATE_DB_PASSWORD=${VISULATE_DB_PASSWORD:-}
+      - VISULATE_DB_PASSWORD_FILE=${VISULATE_DB_PASSWORD_FILE:-}
+      - ALLOW_PLAINTEXT_DB_PASSWORDS=${ALLOW_PLAINTEXT_DB_PASSWORDS:-false}
       - GIT_REPOS_DIR=/app/repos
       - GIT_MODE=local
       - ENABLE_GIT_INTEGRATION=true
@@ -60,7 +65,7 @@ services:
     expose:
       - "5000"
     volumes:
-      - ./query-engine/sql2csv/config:/query-engine/sql2csv/config
+      - ./api-server/config/endpoints.json:/query-engine/sql2csv/config/endpoints.json:ro
       - ./wallet:/opt/oracle/network/admin:ro
     healthcheck:
       test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5000/healthz')"]

@@ -45,109 +45,129 @@ GRANT SELECT ON ALL TABLES IN SCHEMA public TO visulate;
 ---
 
 ## Step 2: Database Registration
-Each database in the Visulate catalog must be registered. The API server maintains a connection pool for each registration, read from a configuration file on the VM.
+Each database in the Visulate catalog must be registered. The API server resolves credentials dynamically at runtime when initializing each connection pool—so passwords never need to be stored in plaintext inside the registration file.
 
-### The registration file (`database.js`)
-The registration file is located at `/home/visulate/config/database.js`. It exports a JavaScript array with connection details.
+### Unified Registration File (`endpoints.json`)
+Both the **API Server** and the **SQL Query Engine** share a single pure JSON file called `endpoints.json` (no plaintext passwords). The API Server locates the file in the following order:
+1. `DB_CONFIG_FILE` or `ENDPOINTS_FILE` environment variable (if set).
+2. `config/endpoints.json` (recommended pure JSON — parsed strictly with `JSON.parse()` without executing JavaScript).
+3. `config/database.json` or legacy `config/database.js` (backward-compatible fallback).
 
-**Sample `database.js`:**
-```javascript
-const endpoints = [
- { namespace: 'prod_oracle',
-    description: 'Oracle Production',
-    connect: { poolAlias: 'prod_oracle',
-              dbType: 'oracle',
-              user: 'visulate',
-              password: 'YourSecurePassword',
-              connectString: 'prod-scan.internal:1521/PROD',
-              poolMin: 4,
-              poolMax: 4
-            }
-  },
-  { namespace: 'prod_postgres',
-    description: 'Postgres Production',
-    connect: { poolAlias: 'prod_postgres',
-              dbType: 'postgres',
-              user: 'visulate',
-              password: 'YourSecurePassword',
-              connectString: 'pg-host.internal:5432/postgres'
-            }
-  }
-];
-module.exports.endpoints = endpoints;
+The SQL Query Engine reads the exact same file (via `ENDPOINTS_FILE` / `DB_CONFIG_FILE` or `sql2csv/config/endpoints.json`), ignores all API-server credential and pool fields, and **only enables SQL access for endpoints where `"sqlEnabled": true`** (fail-closed — defaults to `false`).
+
+See `api-server/config/endpoints.example.json` for a complete template.
+
+### Runtime Credential Resolution
+For each endpoint, `user` and `password` are resolved at connection-pool creation time using vendor-agnostic mechanisms (no Oracle Wallet or cloud-specific SDK dependencies required):
+
+1. **Secret file (`passwordFile` / `userFile` — Recommended for Production):** Reads the secret at runtime from an in-memory or read-only mounted file (e.g. **GCP Secret Manager via Kubernetes Secrets Store CSI Driver**, Cloud Run Secret volume, Kubernetes Secret volume mounts, Docker Secrets `/run/secrets/*`, Vault Agent files, or a `0600` file on a VM). Rotated secret files are picked up when pools reconnect.
+2. **Environment variable (`passwordEnv` / `userEnv`):** Reads a named environment variable at runtime (e.g. Cloud Run Secret Manager env injection, Kubernetes `secretKeyRef`, or an untracked `.env` file).
+3. **Convention fallbacks:** If neither `passwordFile` nor `passwordEnv` is set, Visulate checks `VISULATE_DB_PASSWORD_FILE_<ID>`, `VISULATE_DB_PASSWORD_<ID>` (where `<ID>` is the uppercased, underscore-normalized `poolAlias`/`namespace`), `VISULATE_DB_PASSWORD_FILE`, and `VISULATE_DB_PASSWORD`.
+4. **Legacy inline `password`:** Disabled by default whenever `NODE_ENV=production` or `ALLOW_PLAINTEXT_DB_PASSWORDS=false`.
+
+**Sample `endpoints.json`:**
+```json
+{
+  "endpoints": [
+    {
+      "namespace": "prod_oracle",
+      "description": "Oracle Production (One-Way TLS/TCPS, catalog only)",
+      "sqlEnabled": false,
+      "connect": {
+        "poolAlias": "prod_oracle",
+        "dbType": "oracle",
+        "user": "visulate",
+        "passwordFile": "/run/secrets/visulate_prod_oracle_password",
+        "connectString": "prod-scan.internal:2484/PROD",
+        "tls": {
+          "enabled": true,
+          "matchServerDn": true,
+          "serverCertDn": "CN=prod-scan.internal,O=Example"
+        },
+        "poolMin": 4,
+        "poolMax": 4,
+        "poolIncrement": 0
+      }
+    },
+    {
+      "namespace": "dev_postgres",
+      "description": "Postgres Development (One-Way TLS, SQL Editor enabled)",
+      "sqlEnabled": true,
+      "connect": {
+        "poolAlias": "dev_postgres",
+        "dbType": "postgres",
+        "user": "visulate",
+        "passwordEnv": "VISULATE_DB_PASSWORD_DEV_POSTGRES",
+        "connectString": "pg-host.internal:5432/postgres",
+        "tls": {
+          "enabled": true,
+          "sslMode": "verify-full",
+          "caCertFile": "/etc/ssl/certs/db-ca.pem"
+        }
+      }
+    }
+  ]
+}
 ```
+
+### One-Way TLS / TCPS (No mTLS or Oracle Wallet Required)
+Visulate supports encrypted database transport using standard one-way TLS without client wallets or mTLS:
+
+- **Oracle (`tcps`):**
+  - Set `"tls": true` (defaults to port `2484` if omitted and wraps Easy Connect strings as `tcps://host:port/service`), or provide `"tls": { "enabled": true, "port": 2484, "serverCertDn": "CN=...", "matchServerDn": true }` to verify the server certificate DN.
+  - `api-server/database-setup/sqlnet.ora` configures `SSL_CLIENT_AUTHENTICATION = FALSE` (one-way TLS), `SSL_SERVER_DN_MATCH = ON`, and `SQLNET.ENCRYPTION_CLIENT = REQUESTED` for Native Network Encryption on TCP connections.
+- **PostgreSQL (`ssl`):**
+  - Set `"tls": true` (defaults to `verify-full`) or `"tls": { "enabled": true, "sslMode": "verify-full", "caCertFile": "/path/to/ca.pem" }`.
+  - Global environment fallbacks `DB_SSL_MODE`, `PGSSLMODE`, and `PGSSLROOTCERT` are also honored.
 
 ---
 
 ## Step 3: Registration on VM
-In a VM deployment, follow these steps to register a new connection:
+In a VM deployment, both `visapi` and `vissql` mount `/home/visulate/config`. Follow these steps to register a new connection:
 
 1. **SSH into the VM**: Connect to your Visulate instance.
-2. **Edit the Config**:
+2. **Store the password in a `0600` secret file (or `/home/visulate/.env`)**:
+   ```bash
+   sudo mkdir -p /home/visulate/secrets
+   printf '%s' 'YourSecurePassword' | sudo tee /home/visulate/secrets/visulate_prod_oracle_password >/dev/null
+   sudo chmod 600 /home/visulate/secrets/visulate_prod_oracle_password
+   ```
+   Ensure `/home/visulate/secrets:/run/secrets:ro` is mounted in `docker-compose.yaml` (or use `passwordEnv` with `/home/visulate/.env`).
+3. **Edit the Unified Config**:
    ```bash
    cd /home/visulate
-   sudo vi config/database.js
-   ```
-3. **Add Connection Details**: Add a new object to the `endpoints` array following the sample above.
-4. **Restart Services**:
-   ```bash
-   docker-compose down && docker-compose up -d
-   ```
-
-### SQL Query Engine Registration
-To enable Natural Language to SQL (NL2SQL) and CSV export features, you must also map the endpoint in `config/endpoints.json`.
-
-1. **Edit the Endpoints**:
-   ```bash
    sudo vi config/endpoints.json
    ```
-2. **Add Mapping**: The key must match the `namespace` used in `database.js`.
-   ```json
-   {
-     "prod_oracle": "prod-scan.internal:1521/PROD",
-     "prod_postgres": {
-       "dsn": "pg-host.internal:5432/postgres",
-       "dbType": "postgres"
-     }
-   }
+4. **Add Connection Details**: Add a new object to the `endpoints` array following the sample above. Set `"sqlEnabled": true` if you want to enable the SQL Query Editor and NL2SQL tools for that database, or `"sqlEnabled": false` to restrict it to catalog browsing only.
+5. **Restart Services**:
+   ```bash
+   docker-compose down && docker-compose up -d
    ```
 
 ---
 
 ## Specialized Environments
 
-### Oracle Autonomous Database (ADB)
-Connections to Oracle Autonomous Data Warehouse (ADW) or Transaction Processing (ATP) can be created with or without a wallet. For connections that require a client credentials wallet, use the following configuration.
+### Oracle Autonomous Database (ADB) — One-Way TLS (Walletless)
+Oracle Autonomous Database supports **one-way TLS (TCPS)** without downloading or managing an Oracle mTLS Wallet. Enable one-way TLS in the OCI Console (Access Control List / private endpoint) and copy the walletless TCPS connect string into `endpoints.json` (set `"sqlEnabled": true` if you also want NL2SQL / SQL Query Editor access):
 
-1. **Upload Wallet**: Place the unzipped wallet files in a directory on the VM (e.g., `/home/visulate/wallets/mydb`).
-2. **Update `database.js`**:
-   ```javascript
-   { namespace: 'my_adb',
-     description: 'Autonomous Database',
-     connect: { poolAlias: 'my_adb',
-                dbType: 'oracle',
-                user: 'visulate',
-                password: 'YourPassword',
-                connectString: '(description= (retry_count=20)(retry_delay=3)(address=(protocol=tcps)(port=1521)(host=c4kxe2oq.adb.us-ashburn-1.oraclecloud.com))(connect_data=(service_name=ge4d606ad2861e1_my_adb_tp.adb.oraclecloud.com))(security=(ssl_server_dn_match=no)))',
-                poolMin: 4,
-                poolMax: 4,
-                poolIncrement: 0,
-                externalAuth: false
-              },
-     tnsAdmin: '/visulate-server/config/wallets/mydb'
-   }
-   ```
-   *Note: `/visulate-server/config` inside the container maps to `/home/visulate/config` on the VM host.*
-
-3. **Update `endpoints.json` for NL2SQL**:
-   ```json
-   {
-     "my_adb": {
-         "dsn": "my_adb_high",
-         "wallet_location": "/opt/oracle/network/admin"
-     }
-   }
-   ```
+```json
+{
+  "namespace": "my_adb",
+  "description": "Autonomous Database (One-Way TLS)",
+  "sqlEnabled": true,
+  "connect": {
+    "poolAlias": "my_adb",
+    "dbType": "oracle",
+    "user": "visulate",
+    "passwordFile": "/run/secrets/visulate_my_adb_password",
+    "connectString": "(description=(retry_count=20)(retry_delay=3)(address=(protocol=tcps)(port=1521)(host=example.adb.us-ashburn-1.oraclecloud.com))(connect_data=(service_name=example_my_adb_tp.adb.oraclecloud.com))(security=(ssl_server_dn_match=yes)))",
+    "poolMin": 4,
+    "poolMax": 4,
+    "poolIncrement": 0
+  }
+}
+```
 
 ### Oracle E-Business Suite (EBS)
 EBS databases contain thousands of schemas and tens of thousands of packages. Visulate provides a specialized **Product Prefix Navigation Filter** to handle this volume.

@@ -15,7 +15,7 @@
  */
 const httpConfig = require('../config/http-server.js');
 const logger = require('./logger.js');
-const dbConfig = require('../config/database.js');
+const { dbConfig } = require('./config-sanitizer.js');
 const dbService = require('./database.js');
 const { getObjectDetails } = require('./controller.js');
 const { compareEntities } = require('./compare-service.js');
@@ -475,6 +475,33 @@ async function revokeToken(req, res, next) {
   }
 }
 module.exports.revokeToken = revokeToken;
+const ALLOWED_SEARCH_OBJECT_TYPES = new Set([
+  'TABLE', 'VIEW', 'MATERIALIZED VIEW', 'PACKAGE', 'PACKAGE BODY',
+  'PROCEDURE', 'FUNCTION', 'TRIGGER', 'TYPE', 'TYPE BODY',
+  'INDEX', 'SEQUENCE', 'SYNONYM', 'QUEUE', 'CLUSTER', 'JAVA SOURCE'
+]);
+const MAX_SEARCH_TERMS = 20;
+const MAX_SEARCH_TERM_LENGTH = 200;
+
+function escapeLikePattern(term) {
+  return String(term).toLowerCase().replace(/[\\%_]/g, '\\$&');
+}
+
+function buildSafeCachePath(cacheDir, db, owner, suffix) {
+  const safeDb = String(db || '').toLowerCase().replace(/[^a-z0-9._-]/g, '');
+  const safeOwner = String(owner || '').toLowerCase().replace(/[^a-z0-9_$#-]/g, '');
+  if (!safeDb || safeDb === '.' || safeDb === '..' || !safeOwner || safeOwner === '.' || safeOwner === '..') {
+    throw new Error('Invalid database or schema identifier for metadata cache');
+  }
+  const filename = `${safeDb}_${safeOwner}_${suffix}.json`;
+  const realCacheDir = fs.realpathSync(cacheDir);
+  const targetPath = path.resolve(realCacheDir, filename);
+  if (!targetPath.startsWith(realCacheDir + path.sep)) {
+    throw new Error('Invalid metadata cache path');
+  }
+  return { filename, filePath: targetPath };
+}
+
 async function searchObjectsInternal(db, args) {
   const { search_terms, object_types } = args;
   const endpoint = endpointList[db];
@@ -483,22 +510,53 @@ async function searchObjectsInternal(db, args) {
   }
   const poolAlias = endpoint.poolAlias;
 
-  if (!search_terms || search_terms.length === 0) {
+  if (!Array.isArray(search_terms) || search_terms.length === 0) {
     throw new Error('search_terms array is required');
   }
+  if (!Array.isArray(object_types) || object_types.length === 0) {
+    throw new Error('object_types array is required');
+  }
 
-  const sanitizedTerms = search_terms.map(term => term.toLowerCase().replace(/'/g, "''"));
+  const validTypes = [...new Set(
+    object_types
+      .map(t => String(t || '').trim().toUpperCase())
+      .filter(t => ALLOWED_SEARCH_OBJECT_TYPES.has(t))
+  )];
+  if (validTypes.length === 0) {
+    throw new Error('At least one valid object_type is required');
+  }
 
-  const searchConditions = sanitizedTerms.map(term => `
-    (LOWER(o.object_name) LIKE '%${term}%' OR
-     LOWER(tc.comments) LIKE '%${term}%' OR
-     LOWER(cc.comments) LIKE '%${term}%')
+  const validTerms = search_terms
+    .slice(0, MAX_SEARCH_TERMS)
+    .map(t => String(t || '').trim().slice(0, MAX_SEARCH_TERM_LENGTH))
+    .filter(Boolean);
+  if (validTerms.length === 0) {
+    throw new Error('At least one non-empty search term is required');
+  }
+
+  const binds = {};
+  const typePlaceholders = validTypes.map((type, idx) => {
+    const key = `type_${idx}`;
+    binds[key] = { dir: oracledb.BIND_IN, type: oracledb.STRING, val: type };
+    return `:${key}`;
+  }).join(', ');
+
+  const termPlaceholders = validTerms.map((term, idx) => {
+    const key = `term_${idx}`;
+    binds[key] = { dir: oracledb.BIND_IN, type: oracledb.STRING, val: `%${escapeLikePattern(term)}%` };
+    return `:${key}`;
+  });
+
+  const searchConditions = termPlaceholders.map(ph => `
+    (LOWER(o.object_name) LIKE ${ph} ESCAPE '\\' OR
+     LOWER(tc.comments) LIKE ${ph} ESCAPE '\\' OR
+     LOWER(cc.comments) LIKE ${ph} ESCAPE '\\')
   `).join(' OR ');
 
-  const rankingLogic = sanitizedTerms.map(term => `
-    (CASE WHEN LOWER(o.object_name) LIKE '%${term}%' THEN 10 ELSE 0 END) +
-    (CASE WHEN LOWER(tc.comments) LIKE '%${term}%' THEN 5 ELSE 0 END) +
-    (CASE WHEN LOWER(cc.comments) LIKE '%${term}%' THEN 1 ELSE 0 END)
+  const rankingLogic = termPlaceholders.map(ph => `
+    (CASE WHEN LOWER(o.object_name) LIKE ${ph} ESCAPE '\\' THEN 10 ELSE 0 END) +
+    (CASE WHEN LOWER(tc.comments) LIKE ${ph} ESCAPE '\\' THEN 5 ELSE 0 END) +
+    (CASE WHEN LOWER(cc.comments) LIKE ${ph} ESCAPE '\\' THEN 1 ELSE 0 END)
   `).join(' + ');
 
   const sql = `
@@ -516,7 +574,7 @@ async function searchObjectsInternal(db, args) {
     LEFT JOIN
       dba_col_comments cc ON o.owner = cc.owner AND o.object_name = cc.table_name
     WHERE
-      o.object_type IN ('${object_types.join("','")}') AND
+      o.object_type IN (${typePlaceholders}) AND
       (${searchConditions})
     GROUP BY
       o.owner, o.object_name, o.object_type, tc.comments
@@ -526,7 +584,7 @@ async function searchObjectsInternal(db, args) {
       relevance_score DESC
     FETCH FIRST 7 ROWS ONLY
   `;
-  const result = await dbService.simpleExecute(poolAlias, sql, {});
+  const result = await dbService.simpleExecute(poolAlias, sql, binds);
   const transformedResult = result.map(row => {
     const newRow = {};
     for (const key in row) {
@@ -908,8 +966,7 @@ async function getSchemaColumnsInternal(db, owner, options = {}) {
     if (!fs.existsSync(cacheDir)) {
       fs.mkdirSync(cacheDir, { recursive: true });
     }
-    const filename = `${db.toLowerCase()}_${owner.toLowerCase()}_columns.json`;
-    const filePath = path.join(cacheDir, filename);
+    const { filename, filePath } = buildSafeCachePath(cacheDir, db, owner, 'columns');
     fs.writeFileSync(filePath, JSON.stringify(mappedResult));
 
     logger.log('info', `Cached ${mappedResult.length} columns to: ${filePath}`);
@@ -984,8 +1041,7 @@ async function getSchemaRelationshipsInternal(db, owner, options = {}) {
     if (!fs.existsSync(cacheDir)) {
       fs.mkdirSync(cacheDir, { recursive: true });
     }
-    const filename = `${db.toLowerCase()}_${owner.toLowerCase()}_relationships.json`;
-    const filePath = path.join(cacheDir, filename);
+    const { filename, filePath } = buildSafeCachePath(cacheDir, db, owner, 'relationships');
     fs.writeFileSync(filePath, JSON.stringify(mappedResult));
 
     logger.log('info', `Cached ${mappedResult.length} relationships to: ${filePath}`);
@@ -2010,3 +2066,4 @@ function getMcpStats(req, res) {
   res.status(200).json(sessionStats);
 }
 module.exports.getMcpStats = getMcpStats;
+module.exports.searchObjectsInternal = searchObjectsInternal;

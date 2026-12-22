@@ -1,4 +1,4 @@
-const dbConfig = require('../config/database.js');
+const { dbConfig } = require('./config-sanitizer.js');
 const dbService = require('./database.js');
 const sql = require('./sql-statements');
 const controller = require('./controller.js');

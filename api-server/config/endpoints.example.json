@@ -1,0 +1,56 @@
+{
+  "endpoints": [
+    {
+      "namespace": "oracle-prod",
+      "description": "Production Oracle Database over one-way TLS/TCPS (catalog only, SQL Query Editor disabled)",
+      "sqlEnabled": false,
+      "connect": {
+        "poolAlias": "oracle-prod",
+        "dbType": "oracle",
+        "user": "visulate",
+        "passwordFile": "/run/secrets/visulate_oracle_prod_password",
+        "connectString": "db.internal:2484/orclpdb1.example.com",
+        "tls": {
+          "enabled": true,
+          "matchServerDn": true,
+          "serverCertDn": "CN=db.internal,O=Example"
+        },
+        "poolMin": 2,
+        "poolMax": 4,
+        "poolIncrement": 0
+      }
+    },
+    {
+      "namespace": "oracle-dev",
+      "description": "Development Oracle Database with SQL Query Editor enabled and env var password",
+      "sqlEnabled": true,
+      "connect": {
+        "poolAlias": "oracle-dev",
+        "dbType": "oracle",
+        "user": "visulate",
+        "passwordEnv": "VISULATE_DB_PASSWORD_ORACLE_DEV",
+        "connectString": "localhost:1521/orclpdb1",
+        "poolMin": 2,
+        "poolMax": 4,
+        "poolIncrement": 0
+      }
+    },
+    {
+      "namespace": "postgres-prod",
+      "description": "Production PostgreSQL Database over one-way TLS (catalog only, SQL Query Editor disabled)",
+      "sqlEnabled": false,
+      "connect": {
+        "poolAlias": "postgres-prod",
+        "dbType": "postgres",
+        "user": "visulate",
+        "passwordFile": "/run/secrets/visulate_postgres_prod_password",
+        "connectString": "pg.internal:5432/appdb",
+        "tls": {
+          "enabled": true,
+          "sslMode": "verify-full",
+          "caCertFile": "/etc/ssl/certs/db-ca.pem"
+        }
+      }
+    }
+  ]
+}

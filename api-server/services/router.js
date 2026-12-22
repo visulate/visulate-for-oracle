@@ -22,7 +22,7 @@ const downloadService = require('./download-service.js');
 const gitService = require('./gitService.js');
 const dependencyIndexer = require('./dependencyIndexer.js');
 const modernizationService = require('./modernizationService.js');
-const dbConfig = require('../config/database.js');
+const { dbConfig } = require('./config-sanitizer.js');
 router.use(express.json());
 
 const { Validator, ValidationError } = require('express-json-validator-middleware');

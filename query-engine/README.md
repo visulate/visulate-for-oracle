@@ -58,30 +58,38 @@ Execute the tests by running `pytest` from the `query-engine` directory or via T
 The query engine provides secure MCP (Model Context Protocol) endpoints for AI agents:
 
 ### Secure Workflow
-1. **Create Token**: Use `/mcp/create_credential_token` to generate a secure token
-2. **Execute SQL**: Use `/mcp/execute_sql` with the token (no password needed)
-3. **Revoke Token**: Use `/mcp/revoke_credential_token` when done
+1. **Create Token**: Call `/mcp-sql/call_tool` with `create_credential_token` (requires `database`, `username`, `password`, and `session_id`)
+2. **Execute SQL**: Call `/mcp-sql/call_tool` with `execute_sql` using the token and matching `session_id` (read-only `SELECT` only)
+3. **Revoke Token**: Call `/mcp-sql/call_tool` with `revoke_credential_token` or `revoke_session` when done
 
 ### Example: Creating a Credential Token
 ```bash
-curl -X POST http://localhost:5000/mcp/create_credential_token \
+curl -X POST http://localhost:5000/mcp-sql/call_tool \
   -H "Content-Type: application/json" \
   -d '{
-    "database": "pdb21",
-    "username": "RNTMGR2",
-    "password": "your_password",
-    "expiry_minutes": 60
+    "name": "create_credential_token",
+    "arguments": {
+      "database": "pdb21",
+      "username": "RNTMGR2",
+      "password": "your_password",
+      "session_id": "550e8400-e29b-41d4-a716-446655440000",
+      "expiry_minutes": 60
+    }
   }'
 ```
 
 ### Example: Executing SQL with Token
 ```bash
-curl -X POST http://localhost:5000/mcp/execute_sql \
+curl -X POST http://localhost:5000/mcp-sql/call_tool \
   -H "Content-Type: application/json" \
   -d '{
-    "database": "pdb21",
-    "credential_token": "your_secure_token_here",
-    "sql": "SELECT COUNT(*) FROM user_tables"
+    "name": "execute_sql",
+    "arguments": {
+      "database": "pdb21",
+      "credential_token": "your_secure_token_here",
+      "session_id": "550e8400-e29b-41d4-a716-446655440000",
+      "sql": "SELECT COUNT(*) FROM user_tables"
+    }
   }'
 ```
 
@@ -93,34 +101,27 @@ Create a distribution package:
 python3 setup.py bdist_wheel
 ```
 
-Generate local config file
-```
-mkdir ${HOME}/config/
-curl localhost:3000/endpoints > ${HOME}/config/endpoints.json
-```
-
-Build and run:
-
+Share the unified `endpoints.json` file (setting `"sqlEnabled": true` on databases that allow read-only SQL queries; see `api-server/config/endpoints.example.json`):
 ```
 docker build --rm -t sql2csv:latest .
 docker run -d -p 5000:5000 -e CORS_ORIGIN_WHITELIST=http://localhost:4200 \
-  -v ${HOME}/config:/query-engine/sql2csv/config/ sql2csv:latest
+  -v ${HOME}/config/endpoints.json:/query-engine/sql2csv/config/endpoints.json:ro sql2csv:latest
 ```
 
 ## Production Deployment
 
-The Dockerfile is configured for production with multi-worker Gunicorn:
+The container startup script (`start.sh`) launches multi-worker Gunicorn with `--preload` and a shared ephemeral Fernet key (`MCP_CREDENTIAL_KEY`):
 
-```dockerfile
-CMD gunicorn --worker-tmp-dir /dev/shm --workers=2 --threads=4 \
+```bash
+gunicorn --preload --worker-tmp-dir /dev/shm --workers=2 --threads=4 \
     --worker-class=gthread --bind 0.0.0.0:5000 "sql2csv:create_app()"
 ```
 
 **Key Features:**
-- **Multi-Worker**: 2 Gunicorn workers for concurrent request handling
-- **Shared Storage**: Uses `/dev/shm` for secure credential sharing between workers
-- **Thread Safety**: 4 threads per worker with thread-safe credential management
-- **Security**: RAM-only credential storage with automatic cleanup
+- **Multi-Worker**: 2 Gunicorn workers sharing an ephemeral RAM-only encryption key via `--preload`
+- **Shared Storage**: Uses `/dev/shm` with full 256-bit SHA-256 token digests, atomic `0600` files, and mandatory `session_id` binding
+- **Read-Only Enforcement**: Single-statement `SELECT` validation plus driver-level read-only sessions and timeouts (`QUERY_TIMEOUT_MS`, `MCP_MAX_ROWS`)
+- **One-Way TLS / TCPS**: Supports Oracle `tls` / `tcps://` (no Oracle Wallet or mTLS required) and PostgreSQL `sslmode` / `sslrootcert`
 
 # Manual Testing
 ```

@@ -86,3 +86,4 @@ query-engine/generated_comments.sql
 crane/
 *sessions.db*
 repos/
+api-server/config/database.json

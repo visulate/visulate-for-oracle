@@ -80,53 +80,75 @@ Note: the API server runs a query on startup to verify account privileges. It dr
 
 ### Register your database connection
 
-A kubernetes secret is used to pass database connection details to the instance. Open a text editor and create a file called db-connections.js. With the following content:
-```
-const endpoints = [
-{ namespace: 'vis13',
-  description: 'Test instance',
-  connect: { poolAlias: 'vis13',
-            user: 'visulate',
-            password: 'jkafDD!@997',
-            connectString: 'dev115.visulate.net:1521/vis13',
-            poolMin: 4,
-            poolMax: 4,
-            poolIncrement: 0
-          }
-}
-];
-module.exports.endpoints = endpoints;
-```
+Visulate resolves database passwords at runtime from mounted secret files (`passwordFile`) or environment variables (`passwordEnv`), avoiding plaintext credentials in configuration files.
 
-Edit the password and connectString values to match the ones for your database instance.
+1. Create a unified pure JSON endpoint registration file called `endpoints.json` (shared by both API Server and Query Engine — no plaintext passwords):
+   ```json
+   {
+     "endpoints": [
+       {
+         "namespace": "vis13",
+         "description": "Test instance",
+         "sqlEnabled": true,
+         "connect": {
+           "poolAlias": "vis13",
+           "dbType": "oracle",
+           "user": "visulate",
+           "passwordFile": "/run/secrets/visulate-db/vis13_password",
+           "connectString": "dev115.visulate.net:2484/vis13",
+           "tls": {
+             "enabled": true,
+             "matchServerDn": true
+           },
+           "poolMin": 4,
+           "poolMax": 4,
+           "poolIncrement": 0
+         }
+       }
+     ]
+   }
+   ```
+   *(Set `"sqlEnabled": false` or omit it for catalog-only production environments where ad-hoc SQL queries should be disabled. Omit the `"tls"` block and use port `1521` if your database does not yet use one-way TLS/TCPS.)*
 
-Create a Kubernetes secret called `oracle-database-connections` with `database.js` as a key the registration file contents as its value:
+2. Store the non-sensitive endpoint catalog and the database password separately:
+   - **Recommended on GCP / GKE:** Store the database password in **Google Cloud Secret Manager** and mount it as a read-only in-memory file at `/run/secrets/visulate-db/vis13_password` using the [Secret Manager CSI Driver](https://cloud.google.com/secret-manager/docs/secret-manager-managed-csi-component) (so credentials are pulled at runtime without touching Kubernetes etcd or config files).
+   - **Create the shared `endpoints.json` ConfigMap (and optional K8s Secret if not using Secret Manager CSI):**
+     ```shell
+     # Non-sensitive endpoint catalog (mounted into both API Server and SQL Query Engine)
+     kubectl create configmap visulate-endpoints --from-file=endpoints.json=./endpoints.json
 
-```shell
-kubectl create secret generic oracle-database-connections --from-file=database.js=./db-connections.js
-```
-**Note:** the secret's name is not important but **it's key must be `database.js`**
+     # Separate password secret mounted ONLY into the API Server pod at /run/secrets/visulate-db/vis13_password
+     kubectl create secret generic visulate-db-passwords --from-literal=vis13_password='<STRONG_PASSWORD>'
+     ```
 
-Open the API deployment screen (from GCP -> Kubernetes Engine -> Workloads) and press the `Edit` button
+3. Open the API deployment screen (from GCP -> Kubernetes Engine -> Workloads), press `Edit`, point `config-endpoints-volume` to `visulate-endpoints`, and mount `visulate-db-passwords` (or your Secret Manager CSI volume) read-only at `/run/secrets/visulate-db` (also point the SQL Query Engine deployment's `config-endpoints-volume` to the same `visulate-endpoints` ConfigMap — do **not** mount `db-passwords` into the SQL pod):
 
 ![API Deployment Screen](/images/api-deployment.png){: class="screenshot" tabindex="0" }
 
-Find the "config-database-volume" entry and change the secretName value to "oracle-database-connections"
-
 ![Edit API Deployment](/images/edit-api-deployment.png){: class="screenshot" tabindex="0" }
 
-The edited value should look like this:
-```
+```yaml
+      volumeMounts:
+      - name: config-endpoints-volume
+        mountPath: /visulate-server/config/endpoints.json
+        subPath: endpoints.json
+        readOnly: true
+      - name: db-passwords
+        mountPath: /run/secrets/visulate-db
+        readOnly: true
       volumes:
-      - name: config-database-volume
-      - secret:
-          defaultMode: 420
-          secretName: oracle-database-connections
+      - name: config-endpoints-volume
+        configMap:
+          name: visulate-endpoints
+      - name: db-passwords
+        secret:
+          defaultMode: 0400
+          secretName: visulate-db-passwords
 ```
 
-Press the `Save` button and wait for a new pod to deploy replacing the previous revision.
+Press `Save` and wait for a new pod to deploy replacing the previous revision.
 
-Note: See the [database registration guide](/pages/database-registration.html) for additional details on this step.
+Note: See the [database registration guide](/pages/database-registration.html) for full details on runtime secret resolution (`passwordFile`, `passwordEnv`) and one-way TLS/TCPS.
 
 ### Review your database and its data model
 Open the Visulate UI (using the load balancer IP address assigned by the Ingress). Click on the Database dropdown list. You should see an entry called "vis13". Select the value and wait for the database report to run (may take a couple of seconds). The results will appear below the selection form. Scroll down the page to review.
