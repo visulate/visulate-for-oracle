@@ -32,43 +32,42 @@ if [ ! -d /home/visulate/config ]; then
   docker cp "$api_container:/visulate-server/config/." /home/visulate/config/
   docker rm "$api_container"
 
-  # Overwrite database.js and endpoints.json with dummy entries
-  cat << EOF > /home/visulate/config/database.js
-const endpoints = [
-    {
-        namespace: 'ORCL1',
-        description: 'First Oracle Database',
-        connect: {
-            poolAlias: 'ORCL1',
-            user: 'VISULATE',
-            password: 'password',
-            connectString: '10.0.0.1:1521/ORCL1',
-            poolMin: 4,
-            poolMax: 4,
-            poolIncrement: 0
-        }
-    },
-    {
-        namespace: 'ORCL2',
-        description: 'Second Oracle Database',
-        connect: {
-            poolAlias: 'ORCL2',
-            user: 'VISULATE',
-            password: 'password',
-            connectString: 'db.example.com:1521/ORCL2',
-            poolMin: 4,
-            poolMax: 4,
-            poolIncrement: 0
-        }
-    }
-];
-module.exports.endpoints = endpoints;
-EOF
-
+  # Create unified endpoints.json (shared by API server and Query Engine; passwords supplied at runtime via env/secret files)
+  rm -f /home/visulate/config/database.js
   cat << EOF > /home/visulate/config/endpoints.json
 {
-  "ORCL1": "10.0.0.1:1521/ORCL1",
-  "ORCL2": "db.example.com:1521/ORCL2"
+  "endpoints": [
+    {
+      "namespace": "ORCL1",
+      "description": "First Oracle Database",
+      "sqlEnabled": true,
+      "connect": {
+        "poolAlias": "ORCL1",
+        "dbType": "oracle",
+        "user": "VISULATE",
+        "passwordEnv": "VISULATE_DB_PASSWORD_ORCL1",
+        "connectString": "10.0.0.1:1521/ORCL1",
+        "poolMin": 4,
+        "poolMax": 4,
+        "poolIncrement": 0
+      }
+    },
+    {
+      "namespace": "ORCL2",
+      "description": "Second Oracle Database",
+      "sqlEnabled": false,
+      "connect": {
+        "poolAlias": "ORCL2",
+        "dbType": "oracle",
+        "user": "VISULATE",
+        "passwordEnv": "VISULATE_DB_PASSWORD_ORCL2",
+        "connectString": "db.example.com:1521/ORCL2",
+        "poolMin": 4,
+        "poolMax": 4,
+        "poolIncrement": 0
+      }
+    }
+  ]
 }
 EOF
 fi
@@ -119,6 +118,9 @@ services:
       - VISULATE_AI_MODEL=\${VISULATE_AI_MODEL:-}
       - GEMINI_MODEL=\${GEMINI_MODEL:-}
       - CORS_ORIGIN_WHITELIST=\${CORS_ORIGIN_WHITELIST}
+      - VISULATE_DB_PASSWORD=\${VISULATE_DB_PASSWORD:-}
+      - VISULATE_DB_PASSWORD_FILE=\${VISULATE_DB_PASSWORD_FILE:-}
+      - ALLOW_PLAINTEXT_DB_PASSWORDS=\${ALLOW_PLAINTEXT_DB_PASSWORDS:-false}
       - VISULATE_AGENT_URL=http://ai-agent:10000/agent/generate
       - COMMENT_GENERATOR_URL=http://ai-agent:10003/agent/generate
       - INVALID_OBJECTS_URL=http://ai-agent:10006/agent/generate

@@ -61,6 +61,10 @@
       <input matInput type="password" [(ngModel)]="password">
     </mat-form-field>
 
+    <div class="adb-toggle">
+      <mat-slide-toggle [(ngModel)]="sqlEnabled">Enable SQL Query Editor (<code>sqlEnabled</code>)</mat-slide-toggle>
+    </div>
+
     @if (useFullConnectString && dbType === 'oracle') {
     <mat-form-field appearance="outline" class="full-width">
       <mat-label>Full Connect String</mat-label>
@@ -76,16 +80,15 @@
     <p>Run the following SQL as a privileged user (e.g. SYSTEM or postgres) in your database:</p>
     <pre><code [highlight]="dbType === 'oracle' ? oracleSql : postgresSql"></code></pre>
 
-    <h3>2. VM Configuration</h3>
-    <p>Add the following entry to <code>/home/visulate/config/database.js</code> on your Visulate VM:</p>
-    <pre><code [highlight]="databaseJs"></code></pre>
-
-    <h3>3. SQL Engine Configuration (Optional)</h3>
-    <p>To enable the SQL Query Editor, add this entry to <code>/home/visulate/config/endpoints.json</code>:</p>
+    <h3>2. Endpoint Configuration</h3>
+    <p>Add the following entry to the <code>endpoints</code> array in <code>/home/visulate/config/endpoints.json</code> (shared by both API Server and Query Engine). Set <code>"sqlEnabled": true</code> only for environments where ad-hoc SQL queries should be permitted:</p>
     <pre><code [highlight]="endpointsJson"></code></pre>
 
-    <p>After updating the files, restart the Visulate services:</p>
-    <pre><code>docker restart visapi reverseproxy</code></pre>
+    <h3>3. Runtime Password Injection</h3>
+    <p>Supply the <code>VISULATE</code> password at runtime — never commit plaintext passwords to <code>endpoints.json</code>. Either set the environment variable <code>{{ envVarName }}</code> (or shared <code>VISULATE_DB_PASSWORD</code>) or mount a secret file (e.g. GCP Secret Manager CSI / Kubernetes Secret / Docker Secret) and use <code>passwordFile</code> or <code>{{ envVarName.replace('PASSWORD_', 'PASSWORD_FILE_') }}</code>.</p>
+
+    <p>After updating the configuration, restart the Visulate services:</p>
+    <pre><code>docker restart visapi vissql reverseproxy</code></pre>
   </div>
   }
 </mat-dialog-content>

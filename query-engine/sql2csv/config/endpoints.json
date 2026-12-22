@@ -1,15 +1,88 @@
 {
-  "vis24": "192.168.1.153:1521/orclpdb",
-  "pdb21": "192.168.1.170:1522/pdb21.goldthorp.org",
-  "pdb22": "192.168.1.170:1522/pdb22.goldthorp.org",
-  "pdb23": "192.168.1.170:1522/pdb23.goldthorp.org",
-  "vis25adb": "vis25adb_tp",
-  "cmbs-postgres": {
-    "dsn": "localhost:5432/cmbs",
-    "dbType": "postgres"
-  },
-  "odoo": {
-  "dsn": "localhost:5432/odoo",
-  "dbType": "postgres"
-  }
+  "endpoints": [
+    {
+      "namespace": "pdb21",
+      "description": "40GB Database",
+      "sqlEnabled": true,
+      "connect": {
+        "poolAlias": "pdb21",
+        "dbType": "oracle",
+        "user": "visulate",
+        "passwordEnv": "VISULATE_DB_PASSWORD_PDB21",
+        "connectString": "192.168.1.170:1522/pdb21.goldthorp.org"
+      }
+    },
+    {
+      "namespace": "pdb22",
+      "description": "7GB Database",
+      "sqlEnabled": true,
+      "connect": {
+        "poolAlias": "pdb22",
+        "dbType": "oracle",
+        "user": "visulate",
+        "passwordEnv": "VISULATE_DB_PASSWORD_PDB22",
+        "connectString": "192.168.1.170:1522/pdb22.goldthorp.org"
+      }
+    },
+    {
+      "namespace": "pdb23",
+      "description": "Test Database",
+      "sqlEnabled": true,
+      "connect": {
+        "poolAlias": "pdb23",
+        "dbType": "oracle",
+        "user": "visulate",
+        "passwordEnv": "VISULATE_DB_PASSWORD_PDB23",
+        "connectString": "192.168.1.170:1522/pdb23.goldthorp.org"
+      }
+    },
+    {
+      "namespace": "vis25adb",
+      "description": "Test Database",
+      "sqlEnabled": true,
+      "connect": {
+        "poolAlias": "vis25adb",
+        "dbType": "oracle",
+        "user": "visulate",
+        "passwordEnv": "VISULATE_DB_PASSWORD_VIS25ADB",
+        "connectString": "vis25adb_tp"
+      }
+    },
+    {
+      "namespace": "cmbs-postgres",
+      "description": "CMBS Postgres Database",
+      "sqlEnabled": true,
+      "connect": {
+        "poolAlias": "cmbs-postgres",
+        "dbType": "postgres",
+        "user": "visulate",
+        "passwordEnv": "VISULATE_DB_PASSWORD_CMBS_POSTGRES",
+        "connectString": "localhost:5432/cmbs"
+      }
+    },
+    {
+      "namespace": "odoo",
+      "description": "odoo Database",
+      "sqlEnabled": true,
+      "connect": {
+        "poolAlias": "odoo",
+        "dbType": "postgres",
+        "user": "visulate",
+        "passwordEnv": "VISULATE_DB_PASSWORD_ODOO",
+        "connectString": "localhost:5432/odoo"
+      }
+    },
+    {
+      "namespace": "property_mgmt",
+      "description": "Property Management Database (Postgres)",
+      "sqlEnabled": false,
+      "connect": {
+        "poolAlias": "property_mgmt",
+        "dbType": "postgres",
+        "user": "visulate",
+        "passwordEnv": "VISULATE_DB_PASSWORD_PROPERTY_MGMT",
+        "connectString": "localhost:5432/property_mgmt"
+      }
+    }
+  ]
 }

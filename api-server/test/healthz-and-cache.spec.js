@@ -75,6 +75,29 @@ describe('Healthcheck and Controller Caching Tests', function () {
   });
 
   describe('Endpoints in-memory cache', () => {
+    const { dbConfig } = require('../services/config-sanitizer');
+    let savedEndpoints = null;
+
+    beforeEach(() => {
+      if (!Array.isArray(dbConfig.endpoints) || dbConfig.endpoints.length === 0) {
+        savedEndpoints = Array.isArray(dbConfig.endpoints) ? [...dbConfig.endpoints] : [];
+        dbConfig.endpoints = [
+          {
+            namespace: 'TEST_DB',
+            description: 'Mock Test Database',
+            connect: { poolAlias: 'TEST_DB', dbType: 'oracle', connectString: 'localhost:1521/test' }
+          }
+        ];
+      }
+    });
+
+    afterEach(() => {
+      if (savedEndpoints !== null) {
+        dbConfig.endpoints = savedEndpoints;
+        savedEndpoints = null;
+      }
+    });
+
     it('clearEndpointsCache should empty cache maps', () => {
       controller.endpointsCache.set('*', { timestamp: Date.now(), data: [] });
       controller.dbVersionCache.set('TEST_POOL', 'Oracle Database 19c');

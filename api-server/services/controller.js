@@ -14,19 +14,7 @@
  * limitations under the License.
  */
 
-const path = require('path');
-const dbConfigPath = path.resolve(__dirname, '../config/database.js');
-const dbConfig = new Proxy({}, {
-  get(target, prop) {
-    const current = (require.cache[dbConfigPath] && require.cache[dbConfigPath].exports) || require('../config/database.js');
-    return current[prop];
-  },
-  set(target, prop, value) {
-    const current = (require.cache[dbConfigPath] && require.cache[dbConfigPath].exports) || require('../config/database.js');
-    current[prop] = value;
-    return true;
-  }
-});
+const { dbConfig } = require('./config-sanitizer.js');
 const httpConfig = require('../config/http-server.js');
 const dbService = require('./database.js');
 const sqlRegistry = require('./sql-statements');
@@ -90,6 +78,7 @@ function formatEndpoint(endpoint, objectCountRows, version) {
   epObj['dbType'] = endpoint.connect.dbType || 'oracle';
   epObj['description'] = endpoint.description;
   epObj['connectString'] = endpoint.connect.connectString;
+  epObj['sqlEnabled'] = Boolean(endpoint.sqlEnabled);
   epObj['version'] = version;
   const groupByOwner = groupBy('OWNER');
   epObj['schemas'] = groupByOwner(objectCountRows);

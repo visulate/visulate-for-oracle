@@ -81,20 +81,10 @@ data:
 {{ .Files.Get "ubbagent-config.yaml" | indent 4 }}
 ---
 apiVersion: v1
-kind: Secret
-metadata:
-  name: {{ .Release.Name }}-empty-database-array
-type: Opaque
-stringData:
-  database.js: |-
-{{ .Files.Get "database.js" | indent 4 }}
----
-apiVersion: v1
-kind: Secret
+kind: ConfigMap
 metadata:
   name: {{ .Release.Name }}-empty-endpoints
-type: Opaque
-stringData:
+data:
   endpoints.json: |-
 {{ .Files.Get "endpoints.json" | indent 4 }}
 ---
@@ -164,9 +154,9 @@ spec:
         - name: {{ .Chart.Name }}-{{ .Values.apiServer.label }}
           image: "{{ .Values.apiServer.image.repo }}:{{ .Values.apiServer.image.tag }}"
           volumeMounts:
-            - name: config-database-volume
-              mountPath: /visulate-server/config/database.js
-              subPath: database.js
+            - name: config-endpoints-volume
+              mountPath: /visulate-server/config/endpoints.json
+              subPath: endpoints.json
             - name: logfiles
               mountPath: /visulate-server/logs
             - name: ubbagent-config
@@ -228,9 +218,9 @@ spec:
             - name: ubbagent-state
               mountPath: /var/lib/ubbagent
       volumes:
-        - name: config-database-volume
-          secret:
-            secretName: {{ .Release.Name }}-empty-database-array
+        - name: config-endpoints-volume
+          configMap:
+            name: {{ .Release.Name }}-empty-endpoints
         - name: hbs-templates-dir
           configMap:
             name: {{ .Release.Name }}-hbs-templates
@@ -374,8 +364,8 @@ spec:
             timeoutSeconds: 20
       volumes:
         - name: config-endpoints-volume
-          secret:
-            secretName: {{ .Release.Name }}-empty-endpoints
+          configMap:
+            name: {{ .Release.Name }}-empty-endpoints
 ---
 ######################################
 # Proxy Server

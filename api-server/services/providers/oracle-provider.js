@@ -1,6 +1,7 @@
 const oracledb = require('oracledb');
 const DatabaseProvider = require('./database-provider');
 const logger = require('../logger');
+const { resolveConnectConfig } = require('../credential-resolver');
 
 class OracleProvider extends DatabaseProvider {
   constructor() {
@@ -27,7 +28,8 @@ class OracleProvider extends DatabaseProvider {
 
         const createPromise = (async () => {
           try {
-            await oracledb.createPool(config);
+            const resolvedConfig = resolveConnectConfig(config, poolAlias);
+            await oracledb.createPool(resolvedConfig);
           } finally {
             this.poolCreationMutex.delete(poolAlias);
           }
@@ -73,7 +75,8 @@ class OracleProvider extends DatabaseProvider {
   }
 
   async createPool(config) {
-    return await oracledb.createPool(config);
+    const resolvedConfig = resolveConnectConfig(config, config?.poolAlias || 'oracle');
+    return await oracledb.createPool(resolvedConfig);
   }
 
   async closePool(poolAlias) {

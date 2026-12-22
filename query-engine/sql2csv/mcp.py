@@ -267,13 +267,8 @@ def handle_mcp_request():
                     databases = current_app.endpoints
                     response_text = "Available databases for SQL execution:\n\n"
                     for name, params in databases.items():
-                        if isinstance(params, str):
-                            db_type = "oracle"
-                            dsn = params
-                        else:
-                            db_type = params.get("dbType", "oracle")
-                            dsn = params.get("dsn")
-                        response_text += f"- {name}: {db_type} ({dsn})\n"
+                        db_type = "oracle" if isinstance(params, str) else params.get("dbType", "oracle")
+                        response_text += f"- {name}: {db_type}\n"
                     response_text += "\nNote: Create a credential token first using create_credential_token, then use that token for execute_sql calls."
 
                     return jsonify({
@@ -466,11 +461,7 @@ class McpTools:
             # Retrieve credentials using the token
             credentials = credential_manager.get_credentials(credential_token, session_id)
             if not credentials:
-                # Debug information about credential manager state
-                manager_info = credential_manager.get_instance_info()
-                token_prefix = credential_token[:8] + "..." if credential_token else "none"
-                caller_session = session_id[:8] + "..." if session_id else "none"
-                logger.warning(f"Token validation failed for {database}. Provided token: {token_prefix}, session_id: {caller_session}. Manager info: active_tokens={manager_info['active_tokens']}, instance_id={manager_info['instance_id']}")
+                logger.warning(f"Token validation failed for database '{database}'.")
                 return {
                     "success": False,
                     "error": "Invalid or expired credential token",
@@ -653,8 +644,9 @@ def call_tool():
             databases = current_app.endpoints
 
             response_text = "Available databases for SQL execution:\n\n"
-            for name, connection_string in databases.items():
-                response_text += f"- {name}: {connection_string}\n"
+            for name, params in databases.items():
+                db_type = "oracle" if isinstance(params, str) else params.get("dbType", "oracle")
+                response_text += f"- {name}: {db_type}\n"
             response_text += "\nNote: Create a credential token first using create_credential_token, then use that token for execute_sql calls."
 
             return jsonify({
@@ -673,21 +665,11 @@ def call_tool():
 
 @bp.route('/status', methods=['GET'])
 def mcp_status():
-    """MCP server status endpoint."""
+    """MCP server status endpoint (sanitized; no credential metadata)."""
     return jsonify({
         "status": "running",
         "mcp_available": MCP_AVAILABLE,
         "available_databases": McpTools.get_available_databases(),
         "available_tools": ["create_credential_token", "execute_sql", "revoke_credential_token", "list_databases"],
         "purpose": "SQL execution only - database introspection handled by api-server",
-        "credential_manager": credential_manager.get_instance_info()
-    })
-
-
-@bp.route('/debug/credentials', methods=['GET'])
-def debug_credentials():
-    """Debug endpoint to check credential manager status."""
-    return jsonify({
-        "credential_manager_info": credential_manager.get_instance_info(),
-        "timestamp": time.time()
     })

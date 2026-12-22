@@ -30,6 +30,7 @@ const DEFAULT_CONNECT_TIMEOUT_MS = Number.isFinite(rawTimeout) && rawTimeout > 0
 
 const OracleProvider = require('./providers/oracle-provider');
 const PostgresProvider = require('./providers/postgres-provider');
+const { buildOracleTlsConnectString } = require('./credential-resolver');
 
 const providers = {
   oracle: new OracleProvider(),
@@ -43,21 +44,26 @@ const providers = {
 function extractHostAndPort(connectString, defaultPort = 1521) {
   if (!connectString || typeof connectString !== 'string') return null;
   const str = connectString.trim();
+  const effectiveDefaultPort = (/^tcps:\/\//i.test(str) || /PROTOCOL\s*=\s*TCPS/i.test(str)) ? 2484 : defaultPort;
 
-  // TNS descriptor: e.g. (DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=sales)(PORT=1521))...)
+  // TNS descriptor: e.g. (DESCRIPTION=(ADDRESS=(PROTOCOL=TCPS)(HOST=sales)(PORT=2484))...)
   if (str.includes('(')) {
     const hostMatch = str.match(/HOST\s*=\s*([^)\s]+)/i);
     const portMatch = str.match(/PORT\s*=\s*([^)\s]+)/i);
     if (hostMatch) {
-      return { host: hostMatch[1], port: parseInt(portMatch ? portMatch[1] : defaultPort, 10) };
+      return { host: hostMatch[1], port: parseInt(portMatch ? portMatch[1] : effectiveDefaultPort, 10) };
     }
     return null;
   }
 
-  // Easy Connect or standard URL: host:port/service or //host:port/service or host/db
-  const m = str.match(/(?:^|\/\/)([^:/]+)(?::(\d+))?(?:\/|$)/);
+  // Easy Connect or standard URL: tcps://host:port/service, host:port/service, //host:port/service, or host/db
+  const m = str.match(/^(?:[a-z][a-z0-9+.-]*:\/\/|\/\/)?([^:/?#]+)(?::(\d+))?(?:\/|\?|$)/i);
   if (m) {
-    return { host: m[1], port: parseInt(m[2] || defaultPort, 10) };
+    // Plain TNS alias without host/port/slash (e.g. vis25adb_tp) should not be TCP-probed as hostname
+    if (!str.includes(':') && !str.includes('/')) {
+      return null;
+    }
+    return { host: m[1], port: parseInt(m[2] || effectiveDefaultPort, 10) };
   }
   return null;
 }
@@ -137,8 +143,11 @@ async function validateConnectString(endpoint, timeoutMs = DEFAULT_CONNECT_TIMEO
 
   // Pre-flight TCP reachability check: if host/port can't be reached within timeoutMs,
   // do not invoke the native driver (avoids native ODPI-C background worker thread segfaults on exit).
-  const defaultPort = dbType === 'postgres' ? 5432 : 1521;
-  const hostInfo = extractHostAndPort(connect.connectString, defaultPort);
+  const effectiveConnectString = dbType === 'oracle'
+    ? buildOracleTlsConnectString(connect.connectString, connect.tls)
+    : connect.connectString;
+  const defaultPort = dbType === 'postgres' ? 5432 : (connect.tls ? 2484 : 1521);
+  const hostInfo = extractHostAndPort(effectiveConnectString, defaultPort);
   if (hostInfo) {
     const isReachable = await isTcpPortReachable(hostInfo.host, hostInfo.port, safeTimeout);
     if (!isReachable) {
@@ -175,15 +184,35 @@ async function validateConnectString(endpoint, timeoutMs = DEFAULT_CONNECT_TIMEO
 
 /**
  * Loads database configuration into memory.
- * Supports both standard JavaScript export syntax and pure JSON syntax in database.js / database.json.
- * Updates require.cache so all modules receive the in-memory object.
+ * Supports unified pure JSON (`config/endpoints.json`, `config/database.json`, or `DB_CONFIG_FILE`/`ENDPOINTS_FILE`)
+ * as well as legacy JavaScript export syntax (`config/database.js`).
  *
- * @param {string} [customPath] - Optional path to config file (default: config/database.js)
+ * @param {string} [customPath] - Optional path to config file
  * @returns {object} { dbConfig: object, resolvedPath: string }
  */
+let currentDbConfig = null;
+
+function resolveDefaultConfigPath() {
+  if (process.env.DB_CONFIG_FILE && process.env.DB_CONFIG_FILE.trim()) {
+    return path.resolve(process.env.DB_CONFIG_FILE.trim());
+  }
+  if (process.env.ENDPOINTS_FILE && process.env.ENDPOINTS_FILE.trim()) {
+    return path.resolve(process.env.ENDPOINTS_FILE.trim());
+  }
+  const endpointsJsonPath = path.resolve(__dirname, '../config/endpoints.json');
+  if (fs.existsSync(endpointsJsonPath)) {
+    return endpointsJsonPath;
+  }
+  const databaseJsonPath = path.resolve(__dirname, '../config/database.json');
+  if (fs.existsSync(databaseJsonPath)) {
+    return databaseJsonPath;
+  }
+  return path.resolve(__dirname, '../config/database.js');
+}
+
 function loadDatabaseConfig(customPath) {
-  const defaultPath = path.resolve(__dirname, '../config/database.js');
-  const resolvedPath = customPath ? path.resolve(customPath) : defaultPath;
+  const canonicalCacheKey = path.resolve(__dirname, '../config/database.js');
+  const resolvedPath = customPath ? path.resolve(customPath) : resolveDefaultConfigPath();
 
   let dbConfig = null;
   let rawContent = null;
@@ -194,42 +223,42 @@ function loadDatabaseConfig(customPath) {
     } catch (err) {
       logger.log('error', `Failed to read config file at ${resolvedPath}: ${err.message}`);
     }
+  } else if (!customPath) {
+    logger.log('warn', `No database configuration file found at ${resolvedPath}; starting with empty endpoint list.`);
+    dbConfig = { endpoints: [] };
   }
 
-  // 1. Try requiring as standard JavaScript module first
-  try {
-    delete require.cache[resolvedPath];
-    dbConfig = require(resolvedPath);
-  } catch (requireErr) {
-    // If require failed (e.g. JSON syntax like { "endpoints": [...] } which is invalid JS syntax),
-    // parse as JSON if valid JSON syntax
-    if (rawContent) {
+  const trimmedRaw = (rawContent || '').trim();
+  const isJsonFile = resolvedPath.toLowerCase().endsWith('.json')
+    || trimmedRaw.startsWith('{')
+    || trimmedRaw.startsWith('[');
+
+  if (dbConfig === null) {
+    if (isJsonFile && rawContent !== null) {
+      // Parse pure JSON strictly via JSON.parse() without ever executing config as JS
       try {
         const parsed = JSON.parse(rawContent);
-        dbConfig = {
-          endpoints: Array.isArray(parsed) ? parsed : (parsed.endpoints || [])
-        };
+        if (Array.isArray(parsed)) {
+          dbConfig = { endpoints: parsed };
+        } else if (parsed && Array.isArray(parsed.endpoints)) {
+          dbConfig = { endpoints: parsed.endpoints };
+        } else {
+          logger.log('warn', `JSON config at ${resolvedPath} does not contain an 'endpoints' array; starting with empty endpoint list.`);
+          dbConfig = { endpoints: [] };
+        }
       } catch (jsonErr) {
+        logger.log('error', `Failed to parse JSON database configuration at ${resolvedPath}: ${jsonErr.message}`);
+        throw jsonErr;
+      }
+    } else {
+      // Legacy JavaScript export syntax (database.js)
+      try {
+        delete require.cache[resolvedPath];
+        dbConfig = require(resolvedPath);
+      } catch (requireErr) {
         logger.log('error', `Failed to parse database configuration at ${resolvedPath}: ${requireErr.message}`);
         throw requireErr;
       }
-    } else {
-      throw requireErr;
-    }
-  }
-
-  // 2. If require returned an empty object (which happens when a .js file contains a JSON array [{...}]),
-  // parse as JSON
-  if (rawContent && (!dbConfig || !Array.isArray(dbConfig.endpoints))) {
-    try {
-      const parsed = JSON.parse(rawContent);
-      if (Array.isArray(parsed)) {
-        dbConfig = { endpoints: parsed };
-      } else if (parsed && Array.isArray(parsed.endpoints)) {
-        dbConfig = parsed;
-      }
-    } catch (e) {
-      // Keep existing dbConfig
     }
   }
 
@@ -241,16 +270,60 @@ function loadDatabaseConfig(customPath) {
     dbConfig.endpoints = [];
   }
 
-  // Register in require.cache so any require('./config/database.js') gets this in-memory object
-  require.cache[resolvedPath] = {
+  if (!customPath) {
+    currentDbConfig = dbConfig;
+  }
+
+  // Register in require.cache under both the resolved path and legacy config/database.js
+  // so any external module still requiring '../config/database.js' receives the loaded config
+  const cacheEntry = {
     id: resolvedPath,
     filename: resolvedPath,
     loaded: true,
     exports: dbConfig
   };
+  require.cache[resolvedPath] = cacheEntry;
+  if (!customPath) {
+    require.cache[canonicalCacheKey] = {
+      id: canonicalCacheKey,
+      filename: canonicalCacheKey,
+      loaded: true,
+      exports: dbConfig
+    };
+  }
 
   return { dbConfig, resolvedPath };
 }
+
+function getDatabaseConfig() {
+  if (!currentDbConfig) {
+    loadDatabaseConfig();
+  }
+  return currentDbConfig;
+}
+
+const dbConfigProxy = new Proxy({}, {
+  get(target, prop) {
+    return getDatabaseConfig()[prop];
+  },
+  set(target, prop, value) {
+    getDatabaseConfig()[prop] = value;
+    return true;
+  },
+  has(target, prop) {
+    return prop in getDatabaseConfig();
+  },
+  ownKeys() {
+    return Reflect.ownKeys(getDatabaseConfig());
+  },
+  getOwnPropertyDescriptor(target, prop) {
+    const desc = Object.getOwnPropertyDescriptor(getDatabaseConfig(), prop);
+    if (desc) {
+      desc.configurable = true;
+    }
+    return desc;
+  }
+});
 
 /**
  * Synchronous initial config loader for require() initialization.
@@ -270,7 +343,7 @@ function sanitizeDatabaseConfig(customPath) {
  */
 async function filterInvalidEndpoints(dbConfig, timeoutMs = DEFAULT_CONNECT_TIMEOUT_MS, configPath) {
   const safeTimeout = Number(timeoutMs) > 0 ? Number(timeoutMs) : DEFAULT_CONNECT_TIMEOUT_MS;
-  const defaultPath = path.resolve(__dirname, '../config/database.js');
+  const defaultPath = resolveDefaultConfigPath();
   const resolvedPath = configPath ? path.resolve(configPath) : defaultPath;
 
   const endpoints = dbConfig.endpoints || [];
@@ -296,6 +369,15 @@ async function filterInvalidEndpoints(dbConfig, timeoutMs = DEFAULT_CONNECT_TIME
     dbConfig.endpoints.push(...validEndpoints);
   } else {
     dbConfig.endpoints = validEndpoints;
+  }
+
+  if (!configPath && currentDbConfig && currentDbConfig !== dbConfig) {
+    if (Array.isArray(currentDbConfig.endpoints)) {
+      currentDbConfig.endpoints.length = 0;
+      currentDbConfig.endpoints.push(...validEndpoints);
+    } else {
+      currentDbConfig.endpoints = validEndpoints;
+    }
   }
 
   // Also update require.cache exports if an existing module holds a reference to a cached config object
@@ -324,8 +406,12 @@ async function filterInvalidEndpoints(dbConfig, timeoutMs = DEFAULT_CONNECT_TIME
 
 module.exports = {
   DEFAULT_TIMEOUT_MS: DEFAULT_CONNECT_TIMEOUT_MS,
+  extractHostAndPort,
   validateConnectString,
+  resolveDefaultConfigPath,
   loadDatabaseConfig,
+  getDatabaseConfig,
+  dbConfig: dbConfigProxy,
   sanitizeDatabaseConfig,
   filterInvalidEndpoints
 };

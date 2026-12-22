@@ -10,7 +10,11 @@ if [ -d "/dev/shm/mcp_credentials" ]; then
 fi
 
 export CORS_ORIGIN_WHITELIST="${CORS_ORIGIN_WHITELIST:-http://localhost:3000,http://localhost:4200}"
-gunicorn --worker-tmp-dir /dev/shm --workers=2 --threads=4 --worker-class=gthread --bind 0.0.0.0:5000 "sql2csv:create_app()" &
+if [ -z "${MCP_CREDENTIAL_KEY:-}" ]; then
+    MCP_CREDENTIAL_KEY="$(python3 -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')"
+    export MCP_CREDENTIAL_KEY
+fi
+gunicorn --preload --worker-tmp-dir /dev/shm --workers=2 --threads=4 --worker-class=gthread --bind 0.0.0.0:5000 "sql2csv:create_app()" &
 QUERY_ENGINE_PID=$!
 
 # Wait for query engine to be ready (optional, but good practice)

@@ -164,7 +164,7 @@ describe('modernizationService', () => {
   });
 
   it('collects table migration metadata for PostgreSQL endpoints', async () => {
-    const dbConfig = require('../config/database');
+    const { dbConfig } = require('../services/config-sanitizer');
     const dbService = require('../services/database');
     const origEndpoints = dbConfig.endpoints;
     const origExecute = dbService.simpleExecute;

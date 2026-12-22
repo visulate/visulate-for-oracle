@@ -1,10 +1,12 @@
 import csv
 import sys
+import re
 import simplejson as json
 import oracledb
 import psycopg2
 import psycopg2.extras
 import sqlparse
+from sqlparse import tokens as sql_tokens
 import base64
 import time
 import datetime
@@ -36,9 +38,99 @@ def format_bytes(num):
             return "%3.1f %s" % (num, x)
         num /= step_unit
 
+_FORBIDDEN_SQL_KEYWORDS = frozenset({
+    'INSERT', 'UPDATE', 'DELETE', 'MERGE', 'UPSERT', 'REPLACE',
+    'CREATE', 'ALTER', 'DROP', 'TRUNCATE', 'RENAME', 'COMMENT',
+    'GRANT', 'REVOKE', 'COMMIT', 'ROLLBACK', 'SAVEPOINT', 'LOCK',
+    'COPY', 'CALL', 'DO', 'EXEC', 'EXECUTE', 'BEGIN', 'DECLARE',
+    'PRAGMA', 'VACUUM', 'ANALYZE', 'CLUSTER', 'SET', 'PURGE',
+    'FLASHBACK', 'AUDIT', 'NOAUDIT', 'INTO', 'EXPLAIN',
+    'FUNCTION', 'PROCEDURE', 'PACKAGE', 'TRIGGER', 'SHARING',
+})
+
+
+def _iter_significant_tokens(statement):
+    """Yield non-whitespace, non-comment leaf tokens from a sqlparse Statement."""
+    for tok in statement.flatten():
+        if tok.is_whitespace:
+            continue
+        if tok.ttype in sql_tokens.Comment:
+            continue
+        yield tok
+
+
+def validate_readonly_sql(sql_query):
+    """
+    Strictly validates that `sql_query` is a single, read-only SELECT (or read-only WITH ... SELECT) statement.
+    Rejects:
+      - Multi-statement payloads (e.g. `SELECT 1; DROP TABLE ...`)
+      - Any DML/DDL/DCL/TCL/PLSQL keywords (including Postgres data-modifying CTEs and Oracle WITH FUNCTION/PROCEDURE)
+      - SELECT ... FOR UPDATE / FOR SHARE locking clauses
+      - SELECT ... INTO
+    Returns True if valid, False otherwise.
+    """
+    if not isinstance(sql_query, str) or not sql_query.strip():
+        return False
+
+    parsed = sqlparse.parse(sql_query)
+    if not parsed:
+        return False
+
+    # Collect statements that actually contain non-whitespace, non-comment tokens
+    non_empty_stmts = []
+    for stmt in parsed:
+        sig = [t for t in _iter_significant_tokens(stmt) if not (t.ttype is sql_tokens.Punctuation and t.value == ';')]
+        if sig:
+            non_empty_stmts.append((stmt, sig))
+
+    # Reject empty or multi-statement SQL
+    if len(non_empty_stmts) != 1:
+        return False
+
+    main_stmt, sig_tokens = non_empty_stmts[0]
+    first_tok = sig_tokens[0]
+    first_upper = first_tok.value.upper()
+
+    # Must begin with SELECT or WITH (CTEs)
+    if first_upper not in ('SELECT', 'WITH'):
+        return False
+
+    # If starting with WITH, ensure a SELECT keyword actually appears
+    has_select = (first_upper == 'SELECT')
+
+    for idx, tok in enumerate(sig_tokens):
+        # Skip string literals and quoted identifiers
+        if tok.ttype in sql_tokens.String or tok.ttype in sql_tokens.Literal:
+            continue
+
+        upper_val = tok.value.upper()
+
+        # Check keyword / DML / DDL tokens (and also unquoted identifiers that sqlparse may classify as Name for Oracle/PG commands like COPY/DO/PRAGMA/EXEC/TRUNCATE)
+        is_kw = tok.is_keyword or tok.ttype in (sql_tokens.Keyword, sql_tokens.DML, sql_tokens.DDL, sql_tokens.Keyword.DML, sql_tokens.Keyword.DDL, sql_tokens.Keyword.CTE)
+        if is_kw and upper_val == 'SELECT':
+            has_select = True
+
+        if is_kw and upper_val in _FORBIDDEN_SQL_KEYWORDS:
+            return False
+
+        # Catch keywords that some sqlparse versions classify as Name when not preceded by dot (not table.column)
+        prev_is_dot = idx > 0 and sig_tokens[idx - 1].value == '.'
+        if not prev_is_dot and upper_val in ('COPY', 'PRAGMA', 'EXECUTE', 'EXEC', 'TRUNCATE', 'DECLARE', 'BEGIN', 'MERGE', 'DO', 'CALL'):
+            if tok.ttype not in sql_tokens.String and not (tok.value.startswith('"') and tok.value.endswith('"')):
+                return False
+
+        # Reject locking clauses: FOR UPDATE / FOR SHARE / FOR NO KEY UPDATE / FOR KEY SHARE
+        if is_kw and upper_val == 'FOR' and idx + 1 < len(sig_tokens):
+            next_upper = sig_tokens[idx + 1].value.upper()
+            if next_upper in ('UPDATE', 'SHARE', 'NO', 'KEY'):
+                return False
+
+    return has_select
+
+
 def get_option(option, default):
     """Return an option from the query options dictionary"""
-    query = request.json
+    query = request.json or {}
     options = query.get('options')
     if options is not None:
         return options.get(option, default)
@@ -188,7 +280,7 @@ def pipe_results_as_json(connection, cursor, start_time, download_lobs):
             yield('}')
         except Exception as e:
             current_app.logger.error(f"Error during JSON streaming: {str(e)}")
-            yield(f'{{"error": "Internal Server Error: {str(e)}"}}')
+            yield(json.dumps({"error": f"Internal Server Error: {str(e)}"}))
         finally:
             try:
                 cursor.close()
@@ -201,43 +293,90 @@ def pipe_results_as_json(connection, cursor, start_time, download_lobs):
 
     return Response(generate(download_lobs), mimetype='application/json')
 
+def _build_oracle_tls_dsn(dsn, tls_cfg):
+    """Normalizes an Oracle Easy Connect DSN to TCPS when one-way TLS is configured."""
+    if not dsn or not tls_cfg:
+        return dsn
+    dsn_str = str(dsn).strip()
+    if dsn_str.lower().startswith('tcps://') or '(protocol=tcps)' in dsn_str.lower():
+        return dsn_str
+    if '(' in dsn_str:
+        return dsn_str
+    clean = re.sub(r'^tcp://', '', dsn_str, flags=re.IGNORECASE)
+    if ':' not in clean.split('/')[0] and '/' in clean:
+        host, svc = clean.split('/', 1)
+        port = tls_cfg.get('port', 2484) if isinstance(tls_cfg, dict) else 2484
+        return f"tcps://{host}:{port}/{svc}"
+    return f"tcps://{clean}"
+
+
 def get_connection(username, password, params):
-    """Get a database connection (Oracle or Postgres)"""
+    """Get a database connection (Oracle or Postgres) with TLS/TCPS and read-only session enforcement."""
     db_type = params.get("dbType", "oracle")
+    timeout_ms = int(os.getenv("QUERY_TIMEOUT_MS", "60000"))
     try:
         if db_type == "postgres":
             dsn = params.get("dsn")
+            tls_cfg = params.get("tls") or params.get("ssl")
+            sslmode = params.get("sslmode") or params.get("sslMode") or os.getenv("DB_SSL_MODE") or os.getenv("PGSSLMODE")
+            sslrootcert = params.get("sslrootcert") or os.getenv("PGSSLROOTCERT")
+            if isinstance(tls_cfg, dict):
+                if tls_cfg.get("enabled", True):
+                    sslmode = sslmode or tls_cfg.get("sslmode") or tls_cfg.get("sslMode") or ("verify-full" if tls_cfg.get("caCertFile") else "require")
+                    sslrootcert = sslrootcert or tls_cfg.get("caCertFile") or tls_cfg.get("sslrootcert")
+            elif tls_cfg is True and not sslmode:
+                sslmode = "require"
+
+            connect_kwargs = {
+                "user": username,
+                "password": password,
+                "cursor_factory": psycopg2.extras.RealDictCursor,
+                "options": f"-c statement_timeout={timeout_ms} -c default_transaction_read_only=on",
+            }
+            if sslmode:
+                connect_kwargs["sslmode"] = sslmode
+            if sslrootcert:
+                connect_kwargs["sslrootcert"] = sslrootcert
+
             if '/' in dsn and ':' in dsn and ' ' not in dsn and '=' not in dsn:
                 host_port, dbname = dsn.split('/')
                 host, port = host_port.split(':')
-                connection = psycopg2.connect(
-                    user=username,
-                    password=password,
-                    host=host,
-                    port=port,
-                    database=dbname,
-                    cursor_factory=psycopg2.extras.RealDictCursor
-                )
+                connect_kwargs.update({"host": host, "port": port, "database": dbname})
+                connection = psycopg2.connect(**connect_kwargs)
             else:
-                connection = psycopg2.connect(dsn, user=username, password=password, cursor_factory=psycopg2.extras.RealDictCursor)
+                connection = psycopg2.connect(dsn, **connect_kwargs)
+            connection.set_session(readonly=True, autocommit=False)
             return connection
         else:
-            wallet_location = params.get("wallet_location")
-            if wallet_location:
-                connection = oracledb.connect(user=username, password=password,
-                                                 dsn=params.get("dsn"),
-                                                 config_dir=wallet_location,
-                                                 wallet_location=wallet_location,
-                                                 wallet_password=params.get("wallet_password"))
-            else:
-                connection = oracledb.connect(user=username, password=password, dsn=params.get("dsn"))
+            dsn = params.get("dsn")
+            tls_cfg = params.get("tls") or params.get("ssl")
+            connect_kwargs = {
+                "user": username,
+                "password": password,
+            }
+            # One-way TLS/TCPS support (no Oracle Wallet / mTLS required)
+            if tls_cfg is True or (isinstance(tls_cfg, dict) and tls_cfg.get("enabled", True)):
+                dsn = _build_oracle_tls_dsn(dsn, tls_cfg if isinstance(tls_cfg, dict) else {})
+                if isinstance(tls_cfg, dict):
+                    if tls_cfg.get("serverCertDn"):
+                        connect_kwargs["ssl_server_cert_dn"] = tls_cfg["serverCertDn"]
+                    if "matchServerDn" in tls_cfg:
+                        connect_kwargs["ssl_server_dn_match"] = bool(tls_cfg["matchServerDn"])
+            if params.get("ssl_server_cert_dn"):
+                connect_kwargs["ssl_server_cert_dn"] = params["ssl_server_cert_dn"]
+            if "ssl_server_dn_match" in params:
+                connect_kwargs["ssl_server_dn_match"] = bool(params["ssl_server_dn_match"])
+
+            connect_kwargs["dsn"] = dsn
+            connection = oracledb.connect(**connect_kwargs)
+            connection.call_timeout = timeout_ms
             connection.outputtypehandler = output_type_handler
             return connection
     except Exception as e:
         fail_request(401, description=str(e))
 
 def get_cursor(connection, sql, binds):
-    """Create a cursor and execute a SQL statement"""
+    """Create a cursor and execute a SQL statement in read-only transaction mode."""
     is_postgres = hasattr(connection, 'cursor_factory')
     try:
         cursor = connection.cursor()
@@ -249,7 +388,6 @@ def get_cursor(connection, sql, binds):
         else:
             if is_postgres:
                 # Convert Oracle-style binds to Postgres
-                import re
                 if isinstance(binds, dict):
                     # Convert :name to %(name)s
                     pg_sql = re.sub(r':(\w+)', r'%(\1)s', sql)
@@ -320,31 +458,9 @@ def run_sql(endpoint=None):
     params = get_connection_params(endpoint)
     options = validate_options(request.json.get('options'))
     
-    # Validate SQL - only SELECT allowed
-    parsed = sqlparse.parse(sql)
-    if not parsed:
-        fail_request(400, description="Invalid SQL statement")
-    
-    main_stmt = parsed[0]
-    stmt_type = main_stmt.get_type()
-    
-    if stmt_type != 'SELECT':
-        # Check if it's a WITH statement that is actually a SELECT
-        is_with_select = False
-        if stmt_type == 'UNKNOWN':
-            sql_upper = sql.strip().upper()
-            if sql_upper.startswith('WITH'):
-                # Crude check: does it contain SELECT?
-                # A more robust way is needed but for now let's be strict
-                # Actually sqlparse should identify WITH ... SELECT as SELECT in some versions
-                # but if it's UNKNOWN we need to be careful.
-                if 'SELECT' in sql_upper:
-                    # Final check: does it contain DELETE, INSERT, UPDATE?
-                    if not any(x in sql_upper for x in ['DELETE', 'INSERT', 'UPDATE', 'DROP', 'ALTER']):
-                        is_with_select = True
-        
-        if not is_with_select:
-            fail_request(403, description="SQL statement is not of type SELECT")
+    # Strictly validate SQL - single read-only SELECT statement only
+    if not validate_readonly_sql(sql):
+        fail_request(403, description="SQL statement is not of type SELECT")
 
     # Validate binds
     binds = request.json.get('binds')
@@ -375,10 +491,14 @@ def run_sql(endpoint=None):
         return pipe_results_as_json(connection, cursor, start_time, download_lobs)
 
 def execute_sql_internal(endpoint, sql_query, username, password):
-    """Internal function to execute SQL queries for MCP endpoints."""
+    """Internal function to execute read-only SQL queries for MCP endpoints."""
+    connection = None
+    cursor = None
     try:
         conn_params = get_connection_params(endpoint)
-        sql_query_clean = sql_query.strip()
+        sql_query_clean = (sql_query or "").strip()
+        if not validate_readonly_sql(sql_query_clean):
+            raise ValueError("SQL statement is not of type SELECT")
         sql_query_for_execution = sql_query_clean.rstrip(';')
 
         connection = get_connection(username, password, conn_params)
@@ -386,15 +506,16 @@ def execute_sql_internal(endpoint, sql_query, username, password):
         
         cursor = get_cursor(connection, sql_query_for_execution, None)
 
+        max_rows = int(os.getenv("MCP_MAX_ROWS", "10000"))
         if is_postgres:
-            rows = cursor.fetchall()
+            rows = cursor.fetchmany(max_rows)
             result = []
             for row in rows:
                 processed_row = {k: convert_db_value(v, 'Y') for k, v in row.items()}
                 result.append(processed_row)
         else:
             columns = [desc[0] for desc in cursor.description]
-            rows = cursor.fetchall()
+            rows = cursor.fetchmany(max_rows)
             result = []
             for row in rows:
                 row_dict = {}
@@ -402,12 +523,21 @@ def execute_sql_internal(endpoint, sql_query, username, password):
                     row_dict[columns[i]] = convert_db_value(value, 'Y')
                 result.append(row_dict)
 
-        cursor.close()
-        connection.close()
         return result
     except Exception as e:
         current_app.logger.error(f"Error executing SQL internally for endpoint '{endpoint}': {e}")
         raise
+    finally:
+        if cursor is not None:
+            try:
+                cursor.close()
+            except Exception:
+                pass
+        if connection is not None:
+            try:
+                connection.close()
+            except Exception:
+                pass
 
 def get_connection_params(endpoint):
     """Get the connection parameters for a registered endpoint"""

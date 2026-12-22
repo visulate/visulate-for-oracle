@@ -105,7 +105,7 @@ Change "/api/" to "/api-docs/" to review the API documentation.
 
 ### Register a database
 
-1. Login to the Visulate VM and use sqlplus to verify the connection to the [test database](/pages/create-test-db.html) you created earlier
+1. Login to the Visulate VM and use `sqlplus` to verify the connection to the [test database](/pages/create-test-db.html) you created earlier:
 
     ```
     user@vm-visulate-20240811 /home/visulate $ sqlplus visulate@10.0.0.31:1521/freepdb1
@@ -127,61 +127,63 @@ Change "/api/" to "/api-docs/" to review the API documentation.
     Version 23.4.0.24.05
     ```
 
-    **Note:** this command runs sqlplus from the same container that Visulate uses for database connections. Investigate and resolve any connection issues before continuing.
+    **Note:** This command runs `sqlplus` from the same container that Visulate uses for database connections. Investigate and resolve any connection issues before continuing. If your database listener uses one-way TLS/TCPS (typically port `2484`), test with `tcps://host:2484/service`.
 
-5. Stop Visulate
+2. Stop Visulate:
 
-    ```
+    ```bash
     docker-compose down
-
-    Stopping visulate_visui_1        ... done
-    Stopping visulate_vissql_1       ... done
-    Stopping visulate_visapi_1       ... done
-    Stopping visulate_reverseproxy_1 ... done
-
-    Removing visulate_visui_1        ... done
-    Removing visulate_vissql_1       ... done
-    Removing visulate_visapi_1       ... done
-    Removing visulate_reverseproxy_1 ... done
-
-    Removing network visulate_default
     ```
 
-6. Create database registration entries
+3. Store the database password securely (do **not** put plaintext passwords in `endpoints.json`):
 
-  - Edit `database.js` file in the `/home/visulate/config` directory with the connect details
+    Visulate resolves database credentials at runtime using either a mounted **secret file** (`passwordFile`, e.g., an in-memory `tmpfs` file populated by GCP Secret Manager CSI / Cloud Run / Kubernetes / Docker Secrets, or a `0600` file on a VM) or an **environment variable** (`passwordEnv`). Inline plaintext passwords are blocked in production (`NODE_ENV=production` or `ALLOW_PLAINTEXT_DB_PASSWORDS=false`).
 
-    ```
-    sudo vi config/database.js
+    - **Option 1 (Secret file on the VM or synced from Secret Manager):**
+      ```bash
+      sudo mkdir -p /home/visulate/secrets
+      printf '%s' 'your-visulate-db-password' | sudo tee /home/visulate/secrets/testdb_password >/dev/null
+      sudo chmod 600 /home/visulate/secrets/testdb_password
+      ```
+      Mount `/home/visulate/secrets:/run/secrets:ro` on the `visapi` service in `docker-compose.yaml` and set `"passwordFile": "/run/secrets/testdb_password"`.
 
-    const endpoints = [
-    { namespace: 'testdb',
-        description: 'Example endpoint',
-        connect: { poolAlias: 'testdb',
-                user: 'visulate',
-                password: 'vis1066r',
-                connectString: 'oratest.us-east1-b.c.visulate-llc-dev.internal:1521/free23pdb1',
-                poolMin: 4,
-                poolMax: 4,
-                poolIncrement: 0
-                }
+    - **Option 2 (Environment variable in `/home/visulate/.env`):**
+      ```bash
+      echo "VISULATE_DB_PASSWORD_TESTDB=your-visulate-db-password" | sudo tee -a /home/visulate/.env >/dev/null
+      sudo chmod 600 /home/visulate/.env
+      ```
+
+4. Register the database in `/home/visulate/config/endpoints.json`:
+
+    Both the API Server (`visapi`) and the SQL Query Engine (`vissql`) share this single pure JSON file (see `api-server/config/endpoints.example.json`). Set `"sqlEnabled": true` to allow read-only SQL Query Editor access for the database, or `"sqlEnabled": false` (the default) for catalog-only access:
+
+    ```json
+    {
+      "endpoints": [
+        {
+          "namespace": "testdb",
+          "description": "Example endpoint",
+          "sqlEnabled": true,
+          "connect": {
+            "poolAlias": "testdb",
+            "dbType": "oracle",
+            "user": "visulate",
+            "passwordEnv": "VISULATE_DB_PASSWORD_TESTDB",
+            "connectString": "oratest.us-east1-b.c.visulate-llc-dev.internal:1521/free23pdb1",
+            "poolMin": 4,
+            "poolMax": 4,
+            "poolIncrement": 0
+          }
+        }
+      ]
     }
-    ];
-    module.exports.endpoints = endpoints;
-
     ```
 
-  - Edit `endpoints.json` in the `/home/visulate/config` directory to enable query access for a database. Note: the json key must match an endpoint declared in the database.js file and the json value must match its connectString.
+    > **Enabling one-way TLS / TCPS (no mTLS or Oracle Wallet required):** Set `"connectString": "oratest.example.internal:2484/free23pdb1"` and add `"tls": { "enabled": true, "matchServerDn": true }` (optionally specifying `"serverCertDn"`). For PostgreSQL, set `"dbType": "postgres"` and `"tls": { "enabled": true, "sslMode": "verify-full", "caCertFile": "/etc/ssl/certs/db-ca.pem" }`. Both the API Server and SQL Query Engine honor the same `tls` block automatically. See [Database Setup and Registration](/pages/database-registration.html) for full details.
 
-    ```
-    sudo vi config/endpoints.json
+5. Restart Visulate:
 
-    {"testdb":"oratest.us-east1-b.c.visulate-llc-dev.internal:1521/free23pdb1"}
-    ```
-
-  - Restart Visulate
-
-    ```
+    ```bash
     docker-compose up -d
     ```
 
@@ -236,10 +238,11 @@ A curl command appears below the results. Cut and paste this into a console wind
 
 1. Register an API key in [Google AI Studio](https://aistudio.google.com/app/apikey)
 
-2. Create an `.env` file in the `/home/visulate` directory and add your key. This ensures the key is available to all services (API Server and AI Agents).
+2. Add your key to `/home/visulate/.env` (restrict permissions to `600`). This ensures the key is available to all services (API Server and AI Agents):
 
     ```bash
-    echo "GOOGLE_AI_KEY=your-google-api-key" | sudo tee /home/visulate/.env
+    echo "GOOGLE_AI_KEY=your-google-api-key" | sudo tee -a /home/visulate/.env >/dev/null
+    sudo chmod 600 /home/visulate/.env
     ```
 
 3. Restart Visulate

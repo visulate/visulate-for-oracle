@@ -16,6 +16,7 @@ export class RegistrationHelperComponent {
   public serviceName: string = '';
   public useFullConnectString: boolean = false;
   public fullConnectString: string = '';
+  public sqlEnabled: boolean = false;
   public password: string = '';
   public showInstructions: boolean = false;
 
@@ -50,27 +51,12 @@ GRANT pg_read_all_data TO visulate;
 GRANT pg_read_all_stats TO visulate;`;
   }
 
-  public get databaseJs(): string {
-    const connStr = this.useFullConnectString && this.dbType === 'oracle'
-      ? this.fullConnectString
-      : `${this.host}:${this.port}/${this.serviceName}`;
-    
-    const poolConfig = this.dbType === 'oracle' 
-      ? `,\n             poolMin: 4,
-             poolMax: 4,
-             poolIncrement: 0`
-      : '';
-
-    return `{
-  namespace: '${this.serviceName}',
-  description: '${this.serviceName} Database',
-  connect: { poolAlias: '${this.serviceName}',
-             dbType: '${this.dbType}',
-             user: 'visulate',
-             password: '${this.password}',
-             connectString: '${connStr}'${poolConfig}
-           }
-}`;
+  public get envVarName(): string {
+    const envSuffix = (this.serviceName || 'DB')
+      .toUpperCase()
+      .replace(/[^A-Z0-9]+/g, '_')
+      .replace(/^_+|_+$/g, '') || 'DB';
+    return `VISULATE_DB_PASSWORD_${envSuffix}`;
   }
 
   public get endpointsJson(): string {
@@ -78,13 +64,21 @@ GRANT pg_read_all_stats TO visulate;`;
       ? this.fullConnectString
       : `${this.host}:${this.port}/${this.serviceName}`;
 
-    if (this.dbType === 'oracle') {
-      return `"${this.serviceName}": "${connStr}"`;
-    } else {
-      return `"${this.serviceName}": {
-  "dsn": "${connStr}",
-  "dbType": "postgres"
+    const poolConfig = this.dbType === 'oracle'
+      ? `,\n    "poolMin": 4,\n    "poolMax": 4,\n    "poolIncrement": 0`
+      : '';
+
+    return `{
+  "namespace": "${this.serviceName}",
+  "description": "${this.serviceName} Database",
+  "sqlEnabled": ${this.sqlEnabled},
+  "connect": {
+    "poolAlias": "${this.serviceName}",
+    "dbType": "${this.dbType}",
+    "user": "visulate",
+    "passwordEnv": "${this.envVarName}",
+    "connectString": "${connStr}"${poolConfig}
+  }
 }`;
-    }
   }
 }

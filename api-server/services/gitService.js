@@ -88,22 +88,26 @@ async function withFileLock(lockPath, fn, { timeoutMs = 15000, staleMs = 30000, 
 
 /**
  * Verifies that neither targetAbsPath nor any intermediate directory component
- * under rootDir is a symbolic link.
+ * under rootDir is a symbolic link (uses lstatSync so dangling symlinks are caught).
  */
 function assertNoSymlinkComponents(rootDir, targetAbsPath) {
   const realRoot = fs.realpathSync(rootDir);
   const rel = path.relative(realRoot, targetAbsPath);
-  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+  if (!rel || rel === '.') {
+    return;
+  }
+  if (rel.startsWith('..') || path.isAbsolute(rel)) {
     throw new Error(`Path escapes repository boundary: ${rel}`);
   }
   const parts = rel.split(path.sep);
   let current = realRoot;
   for (const part of parts) {
+    if (!part) continue;
     current = path.join(current, part);
     try {
       const st = fs.lstatSync(current);
       if (st.isSymbolicLink()) {
-        throw new Error(`Symbolic link not allowed in path: ${rel}`);
+        throw new Error(`Invalid repository path: symbolic link not allowed in path: ${rel}`);
       }
     } catch (err) {
       if (err.code === 'ENOENT') {
@@ -112,6 +116,55 @@ function assertNoSymlinkComponents(rootDir, targetAbsPath) {
       throw err;
     }
   }
+}
+
+function hasGitMetadataSegment(relPath) {
+  return String(relPath || '')
+    .split(/[\\\/]+/)
+    .some(seg => seg.toLowerCase() === '.git');
+}
+
+function validateRemoteUrl(url) {
+  const remoteUrl = String(url || '').trim();
+  if (!remoteUrl || /[\s\r\n\0]/.test(remoteUrl) || remoteUrl.startsWith('-')) {
+    throw new Error('Invalid remote URL. Must be an HTTPS or SSH Git URL.');
+  }
+  if (/^git@[a-zA-Z0-9._-]+:[a-zA-Z0-9._\/-]+$/.test(remoteUrl)) {
+    const host = remoteUrl.slice(4, remoteUrl.indexOf(':')).toLowerCase();
+    if (process.env.ALLOW_LOCAL_GIT_REMOTES !== 'true' && (host === 'localhost' || host === '127.0.0.1' || host === '::1')) {
+      throw new Error('Invalid remote URL: loopback hosts are not allowed.');
+    }
+    return remoteUrl;
+  }
+  let parsed;
+  try {
+    parsed = new URL(remoteUrl);
+  } catch (_) {
+    throw new Error('Invalid remote URL. Must be an HTTPS or SSH Git URL.');
+  }
+  const allowedProtocols = new Set(['https:', 'http:', 'ssh:']);
+  if (!allowedProtocols.has(parsed.protocol.toLowerCase())) {
+    throw new Error('Invalid remote URL. Only HTTPS, HTTP, or SSH Git URLs are allowed.');
+  }
+  const hostname = (parsed.hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (!hostname) {
+    throw new Error('Invalid remote URL: missing hostname.');
+  }
+  if (process.env.ALLOW_LOCAL_GIT_REMOTES !== 'true') {
+    const isBlockedHost =
+      hostname === 'localhost' ||
+      hostname === '0.0.0.0' ||
+      hostname === '::1' ||
+      hostname.startsWith('127.') ||
+      hostname.startsWith('169.254.') ||
+      hostname.startsWith('fe80:') ||
+      hostname.endsWith('.local') ||
+      hostname === 'metadata.google.internal';
+    if (isBlockedHost) {
+      throw new Error('Invalid remote URL: loopback or link-local metadata hosts are not allowed.');
+    }
+  }
+  return remoteUrl;
 }
 
 /**
@@ -150,26 +203,6 @@ function isValidServerPrincipal(principal) {
     && /^[a-zA-Z0-9._-]+$/.test(principal)
     && principal !== '.'
     && principal !== '..';
-}
-
-function assertNoSymlinkComponents(realRepoDir, targetPath) {
-  const rel = path.relative(realRepoDir, targetPath);
-  if (!rel || rel === '.') return;
-  if (rel.startsWith('..') || path.isAbsolute(rel)) {
-    throw new Error(`Invalid repository path: '${rel}' escapes repository root`);
-  }
-  let current = realRepoDir;
-  for (const part of rel.split(path.sep)) {
-    if (!part) continue;
-    current = path.join(current, part);
-    if (fs.existsSync(current)) {
-      if (fs.lstatSync(current).isSymbolicLink()) {
-        throw new Error(`Invalid repository path: refusing to traverse symbolic link '${part}'`);
-      }
-    } else {
-      break;
-    }
-  }
 }
 
 function validateBranchName(name, label = 'branch name') {
@@ -236,7 +269,17 @@ function resolveSafePath(repoDir, relativePath = '', mustExist = false) {
   }
   const realRepoDir = fs.realpathSync(repoDir);
   const normalizedRel = (relativePath || '').replace(/^[\\\/]+/, '');
+  if (hasGitMetadataSegment(normalizedRel)) {
+    throw new Error('Invalid repository path: access to .git metadata is not permitted');
+  }
   const resolved = path.resolve(realRepoDir, normalizedRel);
+  if (!resolved.startsWith(realRepoDir + path.sep) && resolved !== realRepoDir) {
+    throw new Error(`Path escapes repository boundary: ${relativePath}`);
+  }
+  if (hasGitMetadataSegment(path.relative(realRepoDir, resolved))) {
+    throw new Error('Invalid repository path: access to .git metadata is not permitted');
+  }
+  assertNoSymlinkComponents(realRepoDir, resolved);
 
   if (mustExist) {
     if (!fs.existsSync(resolved)) {
@@ -245,6 +288,9 @@ function resolveSafePath(repoDir, relativePath = '', mustExist = false) {
     const realTarget = fs.realpathSync(resolved);
     if (!realTarget.startsWith(realRepoDir + path.sep) && realTarget !== realRepoDir) {
       throw new Error(`Path escapes repository boundary: ${relativePath}`);
+    }
+    if (hasGitMetadataSegment(path.relative(realRepoDir, realTarget))) {
+      throw new Error('Invalid repository path: access to .git metadata is not permitted');
     }
     return realTarget;
   } else {
@@ -258,15 +304,19 @@ function resolveSafePath(repoDir, relativePath = '', mustExist = false) {
       if (!realCheckDir.startsWith(realRepoDir + path.sep) && realCheckDir !== realRepoDir) {
         throw new Error(`Path escapes repository boundary: ${relativePath}`);
       }
+      if (hasGitMetadataSegment(path.relative(realRepoDir, realCheckDir))) {
+        throw new Error('Invalid repository path: access to .git metadata is not permitted');
+      }
     }
-    if (!resolved.startsWith(realRepoDir + path.sep) && resolved !== realRepoDir) {
-      throw new Error(`Path escapes repository boundary: ${relativePath}`);
-    }
-    // Prevent overwriting through an existing symlink
-    if (fs.existsSync(resolved)) {
+    // Prevent overwriting through an existing symlink (including dangling symlinks)
+    try {
       const stat = fs.lstatSync(resolved);
       if (stat.isSymbolicLink()) {
         throw new Error(`Cannot write to symbolic link: ${relativePath}`);
+      }
+    } catch (err) {
+      if (err.code !== 'ENOENT') {
+        throw err;
       }
     }
     return resolved;
@@ -389,12 +439,23 @@ function formatGitAuthHeader(authContext) {
  * Never executes through a shell and never writes secrets to repository .git/config.
  */
 async function runGitCommand(repoDir, args, options = {}) {
-  const { logError = true, raw = false } = options;
+  const { logError = true, raw = false, authHeader = null, allowProtocols = null } = options;
   const env = {
     ...process.env,
     GIT_TERMINAL_PROMPT: '0',
     GIT_ASKPASS: 'echo'
   };
+  if (allowProtocols) {
+    env.GIT_ALLOW_PROTOCOL = allowProtocols;
+  }
+  if (authHeader) {
+    // Pass HTTP Authorization header via Git environment config (Git >= 2.31)
+    // so credentials never appear in process command-line arguments (/proc/<pid>/cmdline).
+    const existingCount = Number.parseInt(env.GIT_CONFIG_COUNT || '0', 10) || 0;
+    env[`GIT_CONFIG_KEY_${existingCount}`] = 'http.extraHeader';
+    env[`GIT_CONFIG_VALUE_${existingCount}`] = authHeader;
+    env.GIT_CONFIG_COUNT = String(existingCount + 1);
+  }
   const rawArgs = Array.isArray(args) ? args : args.split(' ').filter(Boolean);
   // Ensure safe.directory is honored for Docker container mounts where host UID != container UID
   const gitArgs = ['-c', 'safe.directory=*', ...rawArgs];
@@ -430,34 +491,37 @@ async function cloneRepoToFolder(remoteUrl, folderName, branch = null, userConte
     fs.mkdirSync(baseDir, { recursive: true });
   }
 
-  const safeFolder = folderName.replace(/[^a-zA-Z0-9._-]/g, '_');
+  const safeFolder = String(folderName || '').replace(/[^a-zA-Z0-9._-]/g, '_');
+  if (!safeFolder || safeFolder === '.' || safeFolder === '..' || safeFolder.startsWith('-')) {
+    throw new Error('Invalid repository folder name');
+  }
   const targetDir = path.join(baseDir, safeFolder);
+
+  if (branch) {
+    validateBranchName(branch, 'branch name');
+  }
+
+  const safeRemoteUrl = validateRemoteUrl(remoteUrl);
 
   if (fs.existsSync(targetDir) && fs.existsSync(path.join(targetDir, '.git'))) {
     await pullRepo(safeFolder, branch, authContext, userContext, 'origin');
     return { success: true, folderName: safeFolder, message: 'Repository already exists; pulled latest from remote.' };
   }
 
-  if (branch && !/^[0-9A-Za-z._\/-]+$/.test(branch)) {
-    throw new Error('Invalid branch name: contains unsafe characters');
-  }
-
-  const safeRemoteUrl = String(remoteUrl).trim();
-  const gitArgs = [];
-
-  // Inject token dynamically for HTTPS if provided
-  const authHeader = formatGitAuthHeader(authContext);
-  if (authHeader && safeRemoteUrl.startsWith('https://')) {
-    gitArgs.push('-c', `http.extraHeader=${authHeader}`);
-  }
-
-  gitArgs.push('clone', '--depth', '1');
+  const gitArgs = ['clone', '--depth', '1'];
   if (branch) {
     gitArgs.push('-b', branch);
   }
-  gitArgs.push(safeRemoteUrl, safeFolder);
+  gitArgs.push('--', safeRemoteUrl, safeFolder);
 
-  const res = await runGitCommand(baseDir, gitArgs, { authContext });
+  // Inject token via Git env config for HTTPS if provided
+  const authHeader = safeRemoteUrl.toLowerCase().startsWith('https://') ? formatGitAuthHeader(authContext) : null;
+
+  const res = await runGitCommand(baseDir, gitArgs, {
+    authContext,
+    authHeader,
+    allowProtocols: 'https:http:ssh'
+  });
   let cloneMsg = res.success ? 'Repository cloned successfully' : res.error;
   if (!res.success) {
     if (cloneMsg && /could not read Username|Authentication failed|terminal prompts disabled/i.test(cloneMsg)) {
@@ -493,15 +557,9 @@ async function pullRepo(identifier, branch = null, authContext = {}, userContext
   const lockPath = getRepoLockPath(repoDir, 'tx');
   return withFileLock(lockPath, async () => {
     const currentBranch = branch || await getCurrentBranch(repoDir);
-    if (!/^[0-9A-Za-z._\/-]+$/.test(currentBranch)) {
-      throw new Error('Invalid branch name: contains unsafe characters');
-    }
+    validateBranchName(currentBranch, 'branch name');
 
-    const gitArgs = [];
     const authHeader = formatGitAuthHeader(authContext);
-    if (authHeader) {
-      gitArgs.push('-c', `http.extraHeader=${authHeader}`);
-    }
 
     // Check if remote exists
     const remoteCheck = await runGitCommand(repoDir, ['remote']);
@@ -510,12 +568,12 @@ async function pullRepo(identifier, branch = null, authContext = {}, userContext
       throw new Error(`Remote '${targetRemote}' does not exist for this repository`);
     }
 
-    gitArgs.push('pull');
+    const gitArgs = ['pull'];
     if (rebase) {
       gitArgs.push('--rebase');
     }
-    gitArgs.push(targetRemote, currentBranch);
-    const res = await runGitCommand(repoDir, gitArgs, { authContext });
+    gitArgs.push('--', targetRemote, currentBranch);
+    const res = await runGitCommand(repoDir, gitArgs, { authContext, authHeader });
 
     if (!res.success) {
       let abortedRebase = false;
@@ -780,8 +838,9 @@ async function renameFile(identifier, oldPath, newPath, userContext = null) {
 
 
 async function createAndCheckoutBranch(identifier, branchName, userContext = null) {
+  validateBranchName(branchName, 'branch name');
   const repoDir = await ensureRepoInitialized(identifier, userContext);
-  const checkRes = await runGitCommand(repoDir, ['rev-parse', '--verify', branchName], { logError: false });
+  const checkRes = await runGitCommand(repoDir, ['rev-parse', '--verify', `refs/heads/${branchName}`], { logError: false });
   if (checkRes.success) {
     return await runGitCommand(repoDir, ['checkout', branchName]);
   } else {
@@ -830,13 +889,10 @@ async function commitAndPush(identifier, branchName, commitMessage = 'Visulate W
 
   if (remoteCheck.success && remotes.includes('origin')) {
     const currentBranch = branchName || await getCurrentBranch(repoDir);
-    const pushArgs = [];
+    validateBranchName(currentBranch, 'branch name');
     const authHeader = formatGitAuthHeader(authContext);
-    if (authHeader) {
-      pushArgs.push('-c', `http.extraHeader=${authHeader}`);
-    }
-    pushArgs.push('push', 'origin', currentBranch);
-    pushRes = await runGitCommand(repoDir, pushArgs, { authContext });
+    const pushArgs = ['push', '--', 'origin', currentBranch];
+    pushRes = await runGitCommand(repoDir, pushArgs, { authContext, authHeader });
 
     if (!pushRes.success) {
       let pushErr = pushRes.stderr || pushRes.error || 'Failed to push changes to remote';
@@ -985,13 +1041,9 @@ async function switchBranch(identifier, branchName, createIfMissing = false, use
         }
 
         if (chosenRemote) {
-          const pullArgs = [];
           const authHeader = formatGitAuthHeader(authContext);
-          if (authHeader) {
-            pullArgs.push('-c', `http.extraHeader=${authHeader}`);
-          }
-          pullArgs.push('pull', '--rebase', chosenRemote, effectiveBase);
-          const pullRes = await runGitCommand(repoDir, pullArgs, { authContext });
+          const pullArgs = ['pull', '--rebase', '--', chosenRemote, effectiveBase];
+          const pullRes = await runGitCommand(repoDir, pullArgs, { authContext, authHeader });
           if (!pullRes.success) {
             const rebaseMergeDir = path.join(repoDir, '.git', 'rebase-merge');
             const rebaseApplyDir = path.join(repoDir, '.git', 'rebase-apply');
@@ -1220,23 +1272,19 @@ async function getRemotes(identifier, userContext = null) {
  */
 async function setRemote(identifier, name = 'origin', url, userContext = null) {
   const remoteName = String(name || 'origin').trim();
-  const remoteUrl = String(url || '').trim();
 
   if (!remoteName || !/^[a-zA-Z0-9._-]+$/.test(remoteName) || remoteName.startsWith('-')) {
     throw new Error('Invalid remote name');
   }
-  if (!remoteUrl || /\s/.test(remoteUrl) || remoteUrl.startsWith('-') ||
-      !/^(https?:\/\/|ssh:\/\/|git@)/i.test(remoteUrl)) {
-    throw new Error('Invalid remote URL. Must be an HTTPS or SSH Git URL.');
-  }
+  const remoteUrl = validateRemoteUrl(url);
 
   const repoDir = await ensureRepoInitialized(identifier, userContext);
   const existing = await getRemotes(identifier, userContext);
   const exists = existing.some(r => r.name === remoteName);
 
   const args = exists
-    ? ['remote', 'set-url', remoteName, remoteUrl]
-    : ['remote', 'add', remoteName, remoteUrl];
+    ? ['remote', 'set-url', '--', remoteName, remoteUrl]
+    : ['remote', 'add', '--', remoteName, remoteUrl];
 
   const res = await runGitCommand(repoDir, args);
   if (!res.success) {
@@ -1522,26 +1570,20 @@ async function pushChanges(identifier, options = {}, userContext = null, authCon
   }
 
   const currentBranch = branchName || await getCurrentBranch(repoDir);
-  if (!/^[0-9A-Za-z._\/-]+$/.test(currentBranch)) {
-    throw new Error('Invalid branch name: contains unsafe characters');
-  }
+  validateBranchName(currentBranch, 'branch name');
 
   // Check whether current branch already has an upstream tracking ref
   const upstreamCheck = await runGitCommand(repoDir, ['rev-parse', '--abbrev-ref', `${currentBranch}@{upstream}`], { logError: false });
   const needsSetUpstream = setUpstream || !upstreamCheck.success;
 
-  const pushArgs = [];
   const authHeader = formatGitAuthHeader(authContext);
-  if (authHeader) {
-    pushArgs.push('-c', `http.extraHeader=${authHeader}`);
-  }
-  pushArgs.push('push');
+  const pushArgs = ['push'];
   if (needsSetUpstream) {
     pushArgs.push('-u');
   }
-  pushArgs.push(targetRemote, currentBranch);
+  pushArgs.push('--', targetRemote, currentBranch);
 
-  const pushRes = await runGitCommand(repoDir, pushArgs, { authContext });
+  const pushRes = await runGitCommand(repoDir, pushArgs, { authContext, authHeader });
   if (!pushRes.success) {
     let pushErr = pushRes.stderr || pushRes.error || 'Failed to push changes to remote';
     if (/could not read Username|Authentication failed|terminal prompts disabled/i.test(pushErr)) {
@@ -1776,13 +1818,9 @@ async function pruneGoneBranches(identifier, options = {}, userContext = null, a
     }
 
     // 1. Fetch and prune stale remote-tracking refs
-    const fetchArgs = [];
     const authHeader = formatGitAuthHeader(authContext);
-    if (authHeader) {
-      fetchArgs.push('-c', `http.extraHeader=${authHeader}`);
-    }
-    fetchArgs.push('fetch', '--prune', targetRemote);
-    const fetchRes = await runGitCommand(repoDir, fetchArgs, { authContext });
+    const fetchArgs = ['fetch', '--prune', '--', targetRemote];
+    const fetchRes = await runGitCommand(repoDir, fetchArgs, { authContext, authHeader });
     if (!fetchRes.success) {
       let fetchErr = fetchRes.stderr || fetchRes.error || `Failed to fetch from remote '${targetRemote}'`;
       if (/could not read Username|Authentication failed|terminal prompts disabled/i.test(fetchErr)) {
@@ -1909,5 +1947,6 @@ module.exports = {
   getRepoLockPath,
   isValidServerPrincipal,
   assertNoSymlinkComponents,
-  validateBranchName
+  validateBranchName,
+  validateRemoteUrl
 };

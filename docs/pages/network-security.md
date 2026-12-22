@@ -11,7 +11,18 @@ This guide covers network connectivity, firewall configuration, and implementing
 Visulate uses the Oracle Instant Client to connect to registered databases. Ensure your network allows traffic from the Visulate VM to your database servers.
 
 ### Firewall Configuration
-You must open the database listener port (typically `1521`, or `1522`) on your database server's firewall to allow incoming connections from the Visulate VM's internal or external IP address.
+You must open the database listener port on your database server's firewall to allow incoming connections from the Visulate VM's internal or external IP address:
+- **Oracle TCP:** typically `1521` or `1522`
+- **Oracle One-Way TLS / TCPS (recommended):** typically `2484`
+- **PostgreSQL:** typically `5432`
+
+### Database Transport Encryption (One-Way TLS / TCPS)
+Visulate supports encrypted database connections using standard one-way TLS without mTLS or Oracle Client Wallets:
+- **Oracle:** Configure `"tls": true` or `"tls": { "enabled": true, "matchServerDn": true, "serverCertDn": "..." }` (or a `tcps://` connect string) in `endpoints.json`. `api-server/database-setup/sqlnet.ora` configures `SSL_CLIENT_AUTHENTICATION = FALSE`, `SSL_SERVER_DN_MATCH = ON`, and `SQLNET.ENCRYPTION_CLIENT = REQUESTED`.
+- **PostgreSQL:** Configure `"tls": { "enabled": true, "sslMode": "verify-full", "caCertFile": "/etc/ssl/certs/db-ca.pem" }` or set `DB_SSL_MODE` / `PGSSLMODE` / `PGSSLROOTCERT`.
+
+### Runtime Database Credentials
+Never store plaintext database passwords in `endpoints.json` (or legacy `database.js`). Configure `passwordFile` (mounted read-only from GCP Secret Manager CSI, Cloud Run secret volumes, Kubernetes Secrets, Docker Secrets, or `0600` VM files) or `passwordEnv`. Inline plaintext passwords are rejected whenever `NODE_ENV=production` or `ALLOW_PLAINTEXT_DB_PASSWORDS=false`. See [Database Setup and Registration](/pages/database-registration.html) for details.
 
 ### Egress IP and NAT
 If your database firewall only allows connections from known external IP addresses, you may need a static Egress IP.

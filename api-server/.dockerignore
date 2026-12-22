@@ -1,0 +1,10 @@
+node_modules/
+downloads/
+logs/
+*.log
+test/
+.env
+.env.*
+!.env.example
+config/database.json
+.git/

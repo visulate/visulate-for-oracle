@@ -165,7 +165,7 @@ describe('Dependency Indexer - Multi-Database .okf/<db>/ Support', function () {
     const gitService = require('../services/gitService');
     const compareService = require('../services/compare-service');
     const controller = require('../services/controller');
-    const dbConfig = require('../config/database');
+    const { dbConfig } = require('../services/config-sanitizer');
 
     const origEndpoints = controller.endpoints;
     const origGetObj = controller.getObjectDetails;

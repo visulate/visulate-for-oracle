@@ -32,13 +32,15 @@ docker exec -it visapi head -n 50 /visulate-server/logs/combined.log
 ### Check your browser developer tools
 Use the network tab to examine the request to the `/api/` endpoint. The response should match the expected list of databases. Make sure the **Object Filter** field in the UI is empty, as it adds a wildcard filter to the results which could exclude databases.
 
-### Check the username, password and connect string
-Verify the contents of `config/database.js` on the VM. This file holds the credentials that the API server reads on startup to establish connection pools.
+### Check the registration file, runtime secrets, and connect string
+Verify `config/endpoints.json` (or `ENDPOINTS_FILE` / `DB_CONFIG_FILE`) on the VM along with your runtime secret source (`passwordFile` mount permissions or `passwordEnv` / `VISULATE_DB_PASSWORD*` environment variables):
 
 ```bash
 cd /home/visulate/config
-cat database.js
+cat endpoints.json
 ```
+
+Note: Inline plaintext passwords are rejected when `NODE_ENV=production` or `ALLOW_PLAINTEXT_DB_PASSWORDS=false`. Check `docker logs visapi` for messages such as `Secret file ... not found`, `ORA-01005: null password given`, or `Plaintext password in database config is disabled`.
 
 ### Test your firewall rules
 
@@ -73,10 +75,10 @@ The `VISULATE` account must have exactly `CREATE SESSION`, `SELECT_CATALOG_ROLE`
 ---
 
 ## Query Editor is not displayed in the UI
-The Query Editor display is controlled by values in the `config/endpoints.json` file.
+The Query Editor display is controlled by the `"sqlEnabled"` flag on each entry in `config/endpoints.json` (defaults to `false`).
 
-1. **Verify matching entries**: The `namespace` in `database.js` must match the key in `endpoints.json`, and the `connectString` must match exactly.
-2. **Restart Services**: If you modify these files, you must restart the containers:
+1. **Verify `sqlEnabled: true`**: Ensure the database entry in `config/endpoints.json` has `"sqlEnabled": true` and that both `visapi` and `vissql` mount the same `endpoints.json` file.
+2. **Restart Services**: If you modify `config/endpoints.json`, restart the containers:
    ```bash
    docker-compose down && docker-compose up -d
    ```
@@ -100,5 +102,5 @@ The **GOOGLE_AI_KEY** environment variable must be set in your `docker-compose.y
 
 ## Container fails to start (CrashLoop)
 If a container like `visapi` or `vissql` keeps crashing:
-1. **Check for Syntax Errors**: Use `docker logs visapi` to check for "SyntaxError" in your `database.js` file.
+1. **Check for Syntax Errors**: Use `docker logs visapi` and `docker logs vissql` to check for JSON syntax errors in your `endpoints.json` file.
 2. **Check Port Conflicts**: Ensure no other service is using port 80 or other exposed ports on the VM.

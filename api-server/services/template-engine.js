@@ -44,8 +44,47 @@ handlebars.registerHelper('unlessAppearsIn', function (arg, csv, options) {
   return (list.includes(arg)) ? options.inverse(this) : options.fn(this);
 });
 
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const ALLOWED_TEMPLATE_NAME = /^[a-zA-Z0-9._-]+\.(?:hbs|mu)$/;
+const TEMPLATE_DIRS = [
+  path.resolve(__dirname, '../hbs-templates'),
+  path.resolve(__dirname, '../config/hbs-templates')
+];
+
+function assertSafeKey(key) {
+  if (typeof key !== 'string' || FORBIDDEN_KEYS.has(key)) {
+    throw new Error('Invalid template variable name');
+  }
+}
+
+function resolveTemplateFile(templateName) {
+  if (typeof templateName !== 'string' || !ALLOWED_TEMPLATE_NAME.test(templateName) || templateName.includes('..')) {
+    throw new Error(`Invalid template name: ${String(templateName)}`);
+  }
+  for (const dir of TEMPLATE_DIRS) {
+    if (!fs.existsSync(dir)) {
+      continue;
+    }
+    const realDir = fs.realpathSync(dir);
+    const candidate = path.resolve(realDir, templateName);
+    if (!candidate.startsWith(realDir + path.sep) || !fs.existsSync(candidate)) {
+      continue;
+    }
+    const stat = fs.lstatSync(candidate);
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      continue;
+    }
+    const realFile = fs.realpathSync(candidate);
+    if (realFile.startsWith(realDir + path.sep)) {
+      return realFile;
+    }
+  }
+  return null;
+}
+
 // Assign varName = varValue
 handlebars.registerHelper('assign', function (varName, varValue, options) {
+  assertSafeKey(varName);
   if (!options.data.root) {
     options.data.root = {};
   }
@@ -54,6 +93,7 @@ handlebars.registerHelper('assign', function (varName, varValue, options) {
 
 // Append a value to an assigned variable
 handlebars.registerHelper('append', function (varName, varValue, options) {
+  assertSafeKey(varName);
   if (!options.data.root) {
     options.data.root = {};
   }
@@ -63,6 +103,7 @@ handlebars.registerHelper('append', function (varName, varValue, options) {
 
 // Return true if value assigned to levelName is different to newLevel else false
 handlebars.registerHelper('ifLevelChanged', function (levelName, newLevel, options) {
+  assertSafeKey(levelName);
   if (!options.data.root) {
     options.data.root = {};
   }
@@ -112,7 +153,15 @@ handlebars.registerHelper('formatLinks', function (objects, options) {
  */
 function removeSpacesInKeys(object) {
   Object.keys(object).forEach(function (key) {
+    if (FORBIDDEN_KEYS.has(key)) {
+      delete object[key];
+      return;
+    }
     const newKey = key.replace(/\s+/g, '');
+    if (FORBIDDEN_KEYS.has(newKey)) {
+      delete object[key];
+      return;
+    }
     if (object[key] && typeof object[key] === 'object') {
       removeSpacesInKeys(object[key]);
     }
@@ -173,10 +222,19 @@ function applyTemplate(resultType, resultSet, req) {
     if (template === 'none') {
       resolve(resultObject);
     } else {
-      // Read template populated by ConfigMap if it exists else use default template
-      const templateFile = (fs.existsSync(path.normalize(`${__dirname}/../hbs-templates/${template}`))) ?
-        path.normalize(`${__dirname}/../hbs-templates/${template}`) :
-        path.normalize(`${__dirname}/../config/hbs-templates/${template}`);
+      // Read template populated by ConfigMap if it exists else use default template.
+      // Strictly constrain template name and canonical path to allowed template directories.
+      let templateFile;
+      try {
+        templateFile = resolveTemplateFile(template);
+      } catch (validationErr) {
+        reject(validationErr.message);
+        return;
+      }
+      if (!templateFile) {
+        reject(`Template ${template} not found`);
+        return;
+      }
       fs.readFile(templateFile, 'utf8', (err, tpl) => {
         if (err) {
           reject(`Template ${template} not found`);
@@ -196,3 +254,4 @@ function applyTemplate(resultType, resultSet, req) {
 }
 
 module.exports.applyTemplate = applyTemplate;
+module.exports.resolveTemplateFile = resolveTemplateFile;

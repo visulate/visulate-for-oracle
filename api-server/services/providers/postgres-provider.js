@@ -1,6 +1,7 @@
 const { Pool } = require('pg');
 const DatabaseProvider = require('./database-provider');
 const logger = require('../logger');
+const { resolveConnectConfig } = require('../credential-resolver');
 
 class PostgresProvider extends DatabaseProvider {
   constructor() {
@@ -11,23 +12,28 @@ class PostgresProvider extends DatabaseProvider {
   async getConnection(poolAlias, config) {
     let pool = this.pools.get(poolAlias);
     if (!pool) {
-      // Create pool if it doesn't exist
-      // Map Oracle-style config to PG-style config
-      // Oracle: { user, password, connectString (host:port/service), poolMin, poolMax }
-      // PG: { user, password, host, port, database, min, max }
-      
-      const [hostPort, dbName] = config.connectString.split('/');
+      // Resolve runtime credentials (passwordFile / passwordEnv) and one-way TLS config
+      const resolved = resolveConnectConfig(config, poolAlias);
+      const [hostPort, dbName] = resolved.connectString.split('/');
       const [host, port] = hostPort.split(':');
 
-      pool = new Pool({
-        user: config.user,
-        password: config.password,
+      const poolConfig = {
+        user: resolved.user,
+        password: resolved.password,
         host: host,
         port: port || 5432,
         database: dbName,
-        min: config.poolMin || 0,
-        max: config.poolMax || 10
-      });
+        min: resolved.poolMin || 0,
+        max: resolved.poolMax || 10
+      };
+      if (resolved.connectionTimeoutMillis) {
+        poolConfig.connectionTimeoutMillis = resolved.connectionTimeoutMillis;
+      }
+      if (resolved.ssl) {
+        poolConfig.ssl = resolved.ssl;
+      }
+
+      pool = new Pool(poolConfig);
       this.pools.set(poolAlias, pool);
     }
     const conn = await pool.connect();

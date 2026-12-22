@@ -73,42 +73,54 @@ The initial deployment from GCP Marketplace provisions an API Server with no reg
 
 ### Create a database registration file
 
-Create a registration file to identify your database connections. Cut and paste the secret below into a text editor or [download from GitHub](https://raw.githubusercontent.com/visulate/visulate-for-oracle/master/api-server/database-setup/sample-db-registration.js). Edit connections in the endpoints array to identify the databases you want to register. Add or remove connection objects as needed.
-```
-const endpoints = [
-{ namespace: 'oracle18XE',
-  description: '18c XE pluggable database instance running in a docker container',
-  connect: { poolAlias: 'oracle18XE',
-            user: 'visulate',
-            password: 'HtuUDK%?4JY#]L3:',
-            connectString: 'db20.visulate.net:41521/XEPDB1',
-            poolMin: 4,
-            poolMax: 4,
-            poolIncrement: 0,
-            poolPingInterval: 0
-          }
-},
-{ namespace: 'oracle11XE',
-  description: '11.2 XE database',
-  connect: { poolAlias: 'oracle11XE',
-            user: 'visulate',
-            password: '7>rC4P?!~U42tS^^',
-            connectString: 'db20.visulate.net:49161/XE',
-            poolMin: 4,
-            poolMax: 4,
-            poolIncrement: 0,
-            poolPingInterval: 0
-          }
+Create a pure JSON registration file (`database.json`) or use [sample-db-registration.js](https://raw.githubusercontent.com/visulate/visulate-for-oracle/master/api-server/database-setup/sample-db-registration.js) to identify your database connections. Supply passwords at runtime via `passwordFile` (e.g., mounted from **Google Cloud Secret Manager via the Secrets Store CSI Driver** or a Kubernetes Secret) or `passwordEnv` — never store plaintext passwords in the registration file:
+
+```json
+{
+  "endpoints": [
+    {
+      "namespace": "oracle_tls",
+      "description": "Oracle database over one-way TLS/TCPS",
+      "connect": {
+        "poolAlias": "oracle_tls",
+        "dbType": "oracle",
+        "user": "visulate",
+        "passwordFile": "/run/secrets/visulate-db/oracle_tls_password",
+        "connectString": "db20.visulate.net:2484/XEPDB1",
+        "tls": {
+          "enabled": true,
+          "matchServerDn": true
+        },
+        "poolMin": 4,
+        "poolMax": 4,
+        "poolIncrement": 0,
+        "poolPingInterval": 0
+      }
+    },
+    {
+      "namespace": "postgres_tls",
+      "description": "PostgreSQL database over one-way TLS",
+      "connect": {
+        "poolAlias": "postgres_tls",
+        "dbType": "postgres",
+        "user": "visulate",
+        "passwordEnv": "VISULATE_DB_PASSWORD_POSTGRES_TLS",
+        "connectString": "pg.internal:5432/appdb",
+        "tls": {
+          "enabled": true,
+          "sslMode": "verify-full",
+          "caCertFile": "/etc/ssl/certs/db-ca.pem"
+        }
+      }
+    }
+  ]
 }
-];
-module.exports.endpoints = endpoints;
 ```
-**Tip:** keep a copy of the database registration file for future use. For example, when [updating to a new version](/pages/upgrade-guide.html)
-of Visulate or to create a new secret after changing the database passwords.
+**Tip:** Keep a copy of the non-sensitive `database.json` registration file for future [upgrades](/pages/upgrade-guide.html), and manage password rotation independently in Secret Manager or Kubernetes Secrets.
 
-### Validate the file for JavaScript syntax errors
+### Validate the file for JSON / JavaScript syntax errors
 
-Use a JavaScript code editor or lint tool to check the registration file for syntax errors before continuing.
+Validate pure JSON with `jq . database.json` (or `python3 -m json.tool database.json`) before creating the Kubernetes ConfigMap/Secret. If using legacy `.js` syntax, validate with a JavaScript linter before continuing:
 For example, a missing comma in the endpoints object would look like this in in Visual Studio Code:
 
 ![JavaScript syntax error](/images/js-syntax-error.png)
