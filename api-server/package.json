@@ -55,6 +55,6 @@
     "tar": "7.5.13",
     "glob": "^14.0.9",
     "inflight": "npm:lru-cache@^10.2.0",
-    "minimatch": "^11.0.13"
+    "minimatch": "^11.0.31"
   }
 }
